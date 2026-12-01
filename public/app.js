@@ -1522,22 +1522,25 @@
     // 显示加载中
     $('#note-body').innerHTML = '<p class="empty">加载中…</p>';
 
-    // 获取目录树并渲染文件列表
-    api('/api/tree').then((d) => {
-      const node = findNode(d.tree, dirRel);
+    // 用已加载的目录树渲染文件列表（避免再拉一次 /api/tree）；
+    // 大库根目录可能有上千篇，列表只渲染前 300 篇，其余用搜索/子目录查看。
+    const FILE_LIST_LIMIT = 300;
+    const renderList = (tree) => {
+      const node = findNode(tree, dirRel);
       if (!node) {
         $('#note-body').innerHTML =
           '<p class="empty">📁 分类：<b>' + esc(dirRel || '(根目录)') + '</b><br>' +
           '目录不存在</p>';
         return;
       }
-      const files = collectFiles(node);
-      if (files.length === 0) {
+      const allFiles = collectFiles(node);
+      if (allFiles.length === 0) {
         $('#note-body').innerHTML =
           '<p class="empty">📁 分类：<b>' + esc(dirRel || '(根目录)') + '</b><br>' +
           '该目录下暂无文档</p>';
         return;
       }
+      const files = allFiles.slice(0, FILE_LIST_LIMIT);
       let html = '<div class="file-list"><table><thead><tr><th>文档名称</th><th>大小</th><th>修改时间</th></tr></thead><tbody>';
       for (const f of files) {
         const size = formatSize(f.size);
@@ -1549,15 +1552,24 @@
           '</tr>';
       }
       html += '</tbody></table></div>';
+      if (allFiles.length > FILE_LIST_LIMIT) {
+        html += '<p class="empty">共 ' + allFiles.length + ' 篇，仅显示前 ' + FILE_LIST_LIMIT +
+          ' 篇；可用左侧子目录或全文搜索定位。</p>';
+      }
       $('#note-body').innerHTML = html;
 
       // 点击行打开文档
       $('#note-body').querySelectorAll('.file-list tbody tr').forEach((tr) => {
         tr.addEventListener('click', () => openNote(tr.dataset.rel));
       });
-    }).catch((e) => {
-      $('#note-body').innerHTML = '<p class="empty" style="color:var(--danger)">加载失败：' + esc(e.message) + '</p>';
-    });
+    };
+    if (state.tree) {
+      renderList(state.tree);
+    } else {
+      api('/api/tree').then((d) => { state.tree = d.tree; renderList(d.tree); }).catch((e) => {
+        $('#note-body').innerHTML = '<p class="empty" style="color:var(--danger)">加载失败：' + esc(e.message) + '</p>';
+      });
+    }
 
     ui.view = { type: 'dir', rel: dirRel || '' };
     saveUI();

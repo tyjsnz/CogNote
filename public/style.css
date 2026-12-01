@@ -1471,3 +1471,27 @@ mark { background: var(--mark-bg); border-radius: 3px; padding: 0 1px; color: in
 
   #toast, .toast { max-width: 92vw; }
 }
+
+/* =========================================================
+   分类文件列表（未选中笔记时的目录视图）
+   ========================================================= */
+.file-list { width: 100%; overflow-x: auto; }
+.file-list table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.file-list th,
+.file-list td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+.file-list th { color: var(--muted); font-weight: 600; font-size: 12px; background: var(--panel-2); }
+.file-list tbody tr { cursor: pointer; }
+.file-list tbody tr:hover { background: var(--code-bg); }
+
+@media (max-width: 820px) {
+  .file-list table { table-layout: fixed; }
+  .file-list th,
+  .file-list td { padding: 9px 6px; }
+  /* 手机上隐藏“修改时间”，只留名称 + 大小，避免横向裁切 */
+  .file-list th:nth-child(3),
+  .file-list td:nth-child(3) { display: none; }
+  .file-list th:first-child,
+  .file-list td:first-child { width: auto; word-break: break-word; }
+  .file-list th:nth-child(2),
+  .file-list td:nth-child(2) { width: 84px; }
+}

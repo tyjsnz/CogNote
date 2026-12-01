@@ -57,6 +57,16 @@ const PASSWORD = '9073';
     let box = await (await page.$('#sidebar')).boundingBox();
     t.ok(box.x < -10, '侧栏默认隐藏（抽屉关闭）', 'x=' + box.x);
 
+    // 默认分类列表在手机上不应横向裁切
+    await page.waitForSelector('.file-list table', { timeout: 20000 });
+    const listInfo = await page.evaluate(() => {
+      const box = document.querySelector('.file-list');
+      const style = getComputedStyle(document.querySelector('.file-list th:nth-child(3)'));
+      return { ow: box.scrollWidth, cw: box.clientWidth, third: style.display };
+    });
+    t.ok(listInfo.ow <= listInfo.cw + 1, '分类列表无横向裁切', JSON.stringify(listInfo));
+    t.ok(listInfo.third === 'none', '手机端隐藏修改时间列');
+
     await page.click('#btn-toggle-sidebar');
     await page.waitForTimeout(400);
     box = await (await page.$('#sidebar')).boundingBox();
