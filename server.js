@@ -43,6 +43,8 @@ const DEFAULT_CONFIG = {
   cloud: { enabled: false, url: '', token: '', dir: '', intervalSec: 60 },
   // 自动更新：url 留空使用官网默认更新源（downloads/latest.json）
   update: { url: '' },
+  // 访问鉴权：对外部署（PWA / 公网实例）时开启，桌面本地使用保持关闭
+  auth: { enabled: false, password: '', secret: '', sessionDays: 30 },
 };
 
 // AI 服务商默认配置
@@ -69,6 +71,7 @@ function loadConfig() {
     cfg.ai = { ...DEFAULT_CONFIG.ai, ...(cfg.ai || {}) };
     cfg.index = { ...DEFAULT_CONFIG.index, ...(cfg.index || {}) };
     cfg.cloud = { ...DEFAULT_CONFIG.cloud, ...(cfg.cloud || {}) };
+    cfg.auth = { ...DEFAULT_CONFIG.auth, ...(cfg.auth || {}) };
     if (!cfg.index.ignoreDirs.includes('_attachments')) cfg.index.ignoreDirs.push('_attachments');
     if (!cfg.index.ignoreDirs.includes(SYNC_STATE_DIR)) cfg.index.ignoreDirs.push(SYNC_STATE_DIR);
     // 兼容旧 notesDir → notesDirs
@@ -81,7 +84,7 @@ function loadConfig() {
     return cfg;
   } catch (err) {
     const base = (IS_PKG || IS_DESKTOP) ? DEFAULT_CONFIG : JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
-    const cfg = { ...base, deepseek: { ...DEFAULT_CONFIG.deepseek, ...(base.deepseek || {}) }, ai: { ...DEFAULT_CONFIG.ai, ...(base.ai || {}) }, index: { ...DEFAULT_CONFIG.index, ...(base.index || {}) }, cloud: { ...DEFAULT_CONFIG.cloud, ...(base.cloud || {}) } };
+    const cfg = { ...base, deepseek: { ...DEFAULT_CONFIG.deepseek, ...(base.deepseek || {}) }, ai: { ...DEFAULT_CONFIG.ai, ...(base.ai || {}) }, index: { ...DEFAULT_CONFIG.index, ...(base.index || {}) }, cloud: { ...DEFAULT_CONFIG.cloud, ...(base.cloud || {}) }, auth: { ...DEFAULT_CONFIG.auth, ...(base.auth || {}) } };
     if (!cfg.index.ignoreDirs.includes('_attachments')) cfg.index.ignoreDirs.push('_attachments');
     if (!cfg.index.ignoreDirs.includes(SYNC_STATE_DIR)) cfg.index.ignoreDirs.push(SYNC_STATE_DIR);
     if (!cfg.notesDirs || !cfg.notesDirs.length) {
@@ -129,6 +132,115 @@ let ai = new DeepSeekAI(aiCfg);
 let review = null;
 // 自动更新进行中标记（防止并发触发）
 const updateState = { running: false };
+
+// ---------- 访问鉴权 ----------
+// 公网 / PWA 部署时开启：登录后发放 HMAC 签名的会话 Cookie。
+// 桌面本地实例（host=127.0.0.1）默认关闭，不改变原有使用方式。
+const AUTH_COOKIE = 'cognote_session';
+
+function authEnabled() {
+  return !!(config.auth && config.auth.enabled && config.auth.password);
+}
+
+function authSecret() {
+  if (!config.auth.secret) {
+    config.auth.secret = crypto.randomBytes(32).toString('hex');
+    try { fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), 'utf8'); } catch { /* 只读文件系统忽略 */ }
+  }
+  return config.auth.secret;
+}
+
+function signSession(exp) {
+  const payload = String(exp);
+  const sig = crypto.createHmac('sha256', authSecret()).update(payload).digest('base64url');
+  return payload + '.' + sig;
+}
+
+function verifySession(token) {
+  if (!token || typeof token !== 'string') return false;
+  const i = token.lastIndexOf('.');
+  if (i <= 0) return false;
+  const payload = token.slice(0, i);
+  const sig = token.slice(i + 1);
+  const exp = Number(payload);
+  if (!Number.isFinite(exp) || exp < Date.now()) return false;
+  const want = crypto.createHmac('sha256', authSecret()).update(payload).digest('base64url');
+  try {
+    if (sig.length !== want.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want));
+  } catch { return false; }
+}
+
+function parseCookies(req) {
+  const out = {};
+  const raw = req.headers.cookie || '';
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    const k = part.slice(0, i).trim();
+    if (!k) continue;
+    out[k] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function isAuthed(req) {
+  if (!authEnabled()) return true;
+  return verifySession(parseCookies(req)[AUTH_COOKIE]);
+}
+
+function requestIsHttps(req) {
+  if (req.socket && req.socket.encrypted) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  return proto === 'https';
+}
+
+function clientIp(req) {
+  // 应用只监听 127.0.0.1，前置 nginx 会覆写 X-Real-IP；
+  // X-Forwarded-For 首段可被客户端伪造，这里取最后一段作为兜底。
+  const real = String(req.headers['x-real-ip'] || '').trim();
+  if (real) return real;
+  const parts = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+  if (parts.length) return parts[parts.length - 1];
+  return (req.socket && req.socket.remoteAddress) || 'unknown';
+}
+
+function sessionCookie(req, maxAgeSec) {
+  const parts = [
+    AUTH_COOKIE + '=' + encodeURIComponent(signSession(Date.now() + maxAgeSec * 1000)),
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=' + maxAgeSec,
+  ];
+  if (requestIsHttps(req)) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function clearSessionCookie(req) {
+  const parts = [AUTH_COOKIE + '=', 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  if (requestIsHttps(req)) parts.push('Secure');
+  return parts.join('; ');
+}
+
+// 登录失败限流：同一 IP 连续失败 8 次锁 10 分钟（进程内）
+const loginFailures = new Map(); // ip -> { fails, until }
+function loginLockRemainMs(ip) {
+  const rec = loginFailures.get(ip);
+  if (!rec || !rec.until) return 0;
+  const left = rec.until - Date.now();
+  if (left <= 0) { loginFailures.delete(ip); return 0; }
+  return left;
+}
+function recordLoginFailure(ip) {
+  const rec = loginFailures.get(ip) || { fails: 0, until: 0 };
+  rec.fails += 1;
+  if (rec.fails >= 8) {
+    rec.until = Date.now() + 10 * 60 * 1000;
+    rec.fails = 0;
+  }
+  loginFailures.set(ip, rec);
+}
 
 // ---------- 云端同步 ----------
 // 云端笔记目录：默认 <程序目录>/云端同步，可在设置中指定
@@ -488,6 +600,8 @@ function publicConfig() {
   if (!c.reviewDirs) c.reviewDirs = [];
   // 云端同步：不返回 token，只返回是否已设置
   delete c.cloud;
+  // 鉴权：只返回是否启用，不泄露口令/密钥
+  c.auth = { enabled: authEnabled() };
   return { ...c, aiConfigured: ai.isConfigured(), cloud: cloudPublicConfig(), version: APP_VERSION };
 }
 
@@ -650,6 +764,39 @@ function ensureDoc(rel) {
 
 // ---------- routes ----------
 async function handleApi(pathname, req, res, url) {
+  // ---- 登录 / 登出 / 鉴权状态（这些接口在鉴权网关处放行）----
+  if (pathname === '/api/auth' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, enabled: authEnabled(), authenticated: isAuthed(req) });
+  }
+
+  if (pathname === '/api/login' && req.method === 'POST') {
+    const ip = clientIp(req);
+    const locked = loginLockRemainMs(ip);
+    if (locked > 0) {
+      return sendJson(res, 429, { ok: false, error: `尝试次数过多，请 ${Math.ceil(locked / 60000)} 分钟后再试` });
+    }
+    if (!authEnabled()) return sendJson(res, 200, { ok: true, enabled: false });
+    const body = await readBody(req);
+    const given = String(body.password || '');
+    const want = String(config.auth.password || '');
+    const a = Buffer.from(given);
+    const b = Buffer.from(want);
+    const match = a.length === b.length && crypto.timingSafeEqual(a, b);
+    if (!match) {
+      recordLoginFailure(ip);
+      return sendJson(res, 401, { ok: false, error: '口令不正确' });
+    }
+    loginFailures.delete(ip);
+    const days = Math.max(1, Math.min(365, parseInt(config.auth.sessionDays, 10) || 30));
+    res.setHeader('Set-Cookie', sessionCookie(req, days * 24 * 3600));
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (pathname === '/api/logout' && req.method === 'POST') {
+    res.setHeader('Set-Cookie', clearSessionCookie(req));
+    return sendJson(res, 200, { ok: true });
+  }
+
   if (pathname === '/api/config' && req.method === 'GET') {
     return sendJson(res, 200, publicConfig());
   }
@@ -1629,6 +1776,40 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const pathname = url.pathname;
   try {
+    // ---- 访问鉴权网关（auth.enabled 时生效）----
+    if (authEnabled()) {
+      const openPaths = new Set(['/login.html', '/manifest.webmanifest', '/sw.js', '/favicon.ico']);
+      const openApi = new Set(['/api/login', '/api/auth', '/api/logout']);
+      const authed = isAuthed(req);
+      if (!authed) {
+        if (pathname.startsWith('/api/') && !openApi.has(pathname)) {
+          return sendJson(res, 401, { ok: false, error: '未登录', authRequired: true });
+        }
+        const wantsHtml = (req.headers.accept || '').includes('text/html');
+        const isPublic = openPaths.has(pathname) || pathname.startsWith('/icons/');
+        if (!pathname.startsWith('/api/') && !isPublic && (pathname === '/' || pathname === '/index.html' || wantsHtml)) {
+          const loginHtml = path.join(ROOT, 'public', 'login.html');
+          try {
+            const data = fs.readFileSync(loginHtml);
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+            return res.end(data);
+          } catch {
+            return notFound(res);
+          }
+        }
+        if (!pathname.startsWith('/api/') && !isPublic) {
+          return sendJson(res, 401, { ok: false, error: '未登录', authRequired: true });
+        }
+      } else if (pathname === '/login.html') {
+        res.writeHead(302, { Location: '/' });
+        return res.end();
+      }
+    } else if (pathname === '/login.html') {
+      // 未开启鉴权的实例（桌面/本地）：登录页无意义，直接回首页
+      res.writeHead(302, { Location: '/' });
+      return res.end();
+    }
+
     if (pathname.startsWith('/api/')) {
       const handled = await handleApi(pathname, req, res, url);
       if (handled === null) return sendJson(res, 404, { ok: false, error: '接口不存在: ' + pathname });

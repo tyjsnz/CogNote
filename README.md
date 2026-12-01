@@ -204,10 +204,46 @@ npm start
   - 加密分享使用独立的「查看密码」打包上传，访问者输密码、服务端现场解密渲染；
   - **忘记加密口令 = 云端副本不可读**（本地明文不受影响，可换口令重新上传）。
 
+## 手机 / PWA
+
+同一套前端支持手机浏览器，也可以「添加到主屏幕」作为 PWA 独立运行：
+
+- **移动端布局**：≤820px 时目录改为抽屉（左上 ☰ 打开、点遮罩关闭、打开笔记自动收起），
+  搜索框独占一行，笔记操作按钮换行不溢出，正文隐藏标题目录；编辑器默认单栏，
+  需要预览时点工具栏预览按钮；目录树长按 = 右键菜单（新建分类 / 重命名 / 删除等）。
+- **离线外壳**：`public/manifest.webmanifest` + `public/sw.js` 缓存应用外壳与静态资源，
+  断网时仍能打开界面；笔记内容仍以联网读取为准。
+- **访问口令**：公网部署必须在配置中开启鉴权，否则任何能访问端口的人都能读写笔记：
+
+```json
+"auth": { "enabled": true, "password": "你的口令", "sessionDays": 30 }
+```
+
+  开启后未登录的 API 请求返回 401、页面自动跳转登录页；登录状态为 HMAC 签名 Cookie
+  （HttpOnly / SameSite=Lax，HTTPS 下 Secure），同一 IP 连续输错 8 次锁定 10 分钟。
+  桌面本地实例（`host: 127.0.0.1`）默认不开启，不影响原有使用。
+
+- **推荐部署**：在服务器上再跑一个实例，作为云同步客户端指向同一台 sync-server，
+  手机端的新建/编辑会经云同步回流到桌面（需要 HTTPS，PWA 才能安装）：
+
+```bash
+docker run -d --name cognote-app --restart unless-stopped --network host \
+  -e KB_DATA_DIR=/data -e COGNOTE_DESKTOP=1 \
+  -v /path/to/cognote-app:/app:ro -v /path/to/data:/data \
+  -w /app node:22-alpine node server.js
+```
+
+  数据目录里的 `config.json` 将 `notesDir` 与 `cloud.dir` 指向同一个目录（例如 `/data/notes`），
+  再填入 sync-server 地址、Token 与加密口令即可。
+
 ## API 一览
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
+| GET  | /api/auth | 鉴权状态（是否启用 / 当前是否已登录） |
+| POST | /api/login | 口令登录（设置 HttpOnly 会话 Cookie） |
+| POST | /api/logout | 退出登录 |
+| GET  | /api/status | 索引构建进度 |
 | GET  | /api/tree | 笔记目录树 |
 | GET  | /api/search?q= | 全文检索 |
 | GET  | /api/note?rel= | 读取笔记 |

@@ -1347,3 +1347,127 @@ mark { background: var(--mark-bg); border-radius: 3px; padding: 0 1px; color: in
   animation: index-spin .8s linear infinite;
 }
 @keyframes index-spin { to { transform: rotate(360deg); } }
+
+/* =========================================================
+   移动端 / PWA（≤ 820px）
+   - 侧栏改为抽屉（左上 ☰ 打开，点遮罩关闭）
+   - 顶栏两行：搜索独占一行
+   - 正文/编辑器铺满，隐藏右侧 AI 面板与标题目录
+   - 触控目标放大，输入框 16px 避免 iOS 聚焦缩放
+   ========================================================= */
+#sidebar-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: var(--overlay);
+  z-index: 70;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .25s var(--ease);
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (max-width: 820px) {
+  :root { --measure: 100%; }
+
+  html, body { height: 100%; }
+  body { height: 100dvh; }
+
+  #topbar {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 8px 10px;
+    padding-top: calc(8px + env(safe-area-inset-top));
+  }
+  .brand { font-size: 15px; letter-spacing: -.1px; }
+  .search-box {
+    order: 5;
+    flex-basis: 100%;
+    max-width: none;
+    gap: 4px;
+  }
+  .search-box input { font-size: 16px; padding: 9px 12px; }
+  #search-btn { padding: 6px 10px; }
+  .top-actions { gap: 2px; }
+  #topbar .top-actions button,
+  #topbar .btn-link { padding: 6px 7px; font-size: 15px; }
+  /* 次要动作在手机上收进设置/长按菜单 */
+  #btn-rescan, #btn-show-links, #ai-badge, #cloud-badge { display: none !important; }
+  #btn-toggle-sidebar { padding: 6px 8px; font-size: 18px; }
+
+  #sidebar-overlay { display: block; }
+  body.sidebar-open #sidebar-overlay { opacity: 1; pointer-events: auto; }
+
+  #sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 80;
+    width: min(84vw, 340px);
+    min-width: 0;
+    transform: translateX(-105%);
+    transition: transform .25s var(--ease);
+    box-shadow: var(--shadow-3);
+    padding: 12px;
+    padding-top: calc(12px + env(safe-area-inset-top));
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-right: 1px solid var(--border);
+  }
+  /* 移动端忽略“已收起”状态，抽屉由 body.sidebar-open 控制 */
+  #layout.sidebar-collapsed #sidebar {
+    width: min(84vw, 340px);
+    min-width: 0;
+    padding: 12px;
+    padding-top: calc(12px + env(safe-area-inset-top));
+    opacity: 1;
+    overflow-y: auto;
+    pointer-events: auto;
+    border-right: 1px solid var(--border);
+  }
+  body.sidebar-open #sidebar { transform: translateX(0); }
+
+  .tree-node { padding: 8px 6px; font-size: 15px; -webkit-touch-callout: none; }
+  .tree-node .arrow { width: 22px; }
+  .tag-chip { font-size: 13px; padding: 5px 12px; }
+
+  #main { padding: 10px 12px; padding-bottom: calc(20px + env(safe-area-inset-bottom)); }
+
+  .note-toolbar {
+    top: -10px;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px;
+  }
+  .note-path { font-size: 12px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .note-actions { width: 100%; flex-wrap: wrap; justify-content: flex-end; gap: 2px; flex-shrink: 1; min-width: 0; }
+  .note-actions button { padding: 7px 9px; font-size: 14px; }
+  #btn-cover, #btn-review-enroll { display: none !important; }
+
+  .viewer-body { gap: 0; }
+  #viewer-cover { display: none !important; }
+  .markdown-body { font-size: 15px; }
+  .markdown-body pre { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+
+  #ai-panel { display: none !important; }
+
+  #edit-title, #edit-tags { font-size: 16px; }
+  #vditor-wrap > .cherry { height: calc(100dvh - 300px); min-height: 260px; }
+  /* Cherry 工具栏在小屏横向滚动，避免撑破布局 */
+  #vditor-wrap .cherry-toolbar,
+  #vditor-wrap .cherry-toolbar-wrapper { overflow-x: auto; flex-wrap: nowrap; }
+  #vditor-wrap .cherry-toolbar::-webkit-scrollbar { height: 0; }
+  #vditor-wrap .cherry-editor,
+  #vditor-wrap .cherry-previewer { font-size: 15px; }
+
+  .modal { padding: 12px; padding-top: calc(12px + env(safe-area-inset-top)); }
+  .modal-box { width: 94vw !important; max-width: 94vw; max-height: 88dvh; overflow-y: auto; }
+  .modal-foot { flex-wrap: wrap; }
+  .modal-foot button { flex: 1; min-width: 100px; }
+
+  .index-progress { top: auto; bottom: calc(14px + env(safe-area-inset-bottom)); font-size: 12.5px; }
+
+  #toast, .toast { max-width: 92vw; }
+}

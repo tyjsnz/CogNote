@@ -198,6 +198,11 @@
   async function api(url, opts) {
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
+    // 公网实例开启了访问口令：会话过期时回到登录页
+    if (res.status === 401 && data && data.authRequired) {
+      location.replace('/login.html');
+      throw new Error('未登录');
+    }
     if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
     return data;
   }
@@ -261,6 +266,8 @@
 
   async function fetchConfig() {
     state.config = await api('/api/config');
+    const logoutBtn = $('#btn-logout');
+    if (logoutBtn) logoutBtn.classList.toggle('hidden', !state.config.auth?.enabled);
     const badge = $('#ai-badge');
     const provider = (state.config.ai?.provider || 'deepseek').toUpperCase();
     if (state.config.aiConfigured) {
@@ -1152,6 +1159,44 @@
         showCtxMenu(e.clientX, e.clientY, [{ action: 'new-root', label: '📁 新建根分类' }]);
       }
     });
+    // 移动端长按 = 右键菜单（iOS/Android 不派发 contextmenu）
+    const treeEl = $('#tree');
+    let lpTimer = null;
+    let lpStart = null;
+    let lpFired = false;
+    const cancelLongPress = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
+    treeEl.addEventListener('touchstart', (e) => {
+      if (e.touches.length !== 1) return;
+      const node = e.target.closest('.tree-node');
+      if (!node) return;
+      const t = e.touches[0];
+      lpStart = { x: t.clientX, y: t.clientY };
+      lpFired = false;
+      cancelLongPress();
+      lpTimer = setTimeout(() => {
+        lpTimer = null;
+        if (!lpStart) return;
+        lpFired = true;
+        node.dispatchEvent(new MouseEvent('contextmenu', {
+          bubbles: true, cancelable: true, view: window,
+          clientX: lpStart.x, clientY: lpStart.y,
+        }));
+      }, 550);
+    }, { passive: true });
+    treeEl.addEventListener('touchmove', (e) => {
+      if (!lpStart || !e.touches.length) return;
+      const t = e.touches[0];
+      if (Math.abs(t.clientX - lpStart.x) > 10 || Math.abs(t.clientY - lpStart.y) > 10) cancelLongPress();
+    }, { passive: true });
+    treeEl.addEventListener('touchend', cancelLongPress);
+    treeEl.addEventListener('touchcancel', cancelLongPress);
+    treeEl.addEventListener('click', (e) => {
+      if (!lpFired) return;
+      lpFired = false;
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
+
     document.addEventListener('click', hideCtxMenu);
     document.addEventListener('contextmenu', (e) => {
       // 在目录树/编辑器内右键由各自处理；仅当右键点击无关区域时收起菜单
@@ -1319,6 +1364,7 @@
   }
 
   async function openNote(treeRel) {
+    closeMobileSidebar();
     const { rel, dir } = stripDirPrefix(treeRel);
     state.currentRel = rel;
     state.currentNoteDir = dir;
@@ -1379,6 +1425,9 @@
         const langMap = { js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript', ts: 'typescript', tsx: 'typescript', py: 'python', sh: 'bash', bash: 'bash', zsh: 'bash', yml: 'yaml', h: 'c', hpp: 'cpp', rb: 'ruby', ex: 'elixir', exs: 'elixir', hs: 'haskell', clj: 'clojure', gql: 'graphql', tf: 'hcl', hcl: 'hcl', makefile: 'makefile', mk: 'makefile' };
         const lang = langMap[ext] || ext;
         let highlighted = esc(text);
+        if (typeof hljs === 'undefined') {
+          try { await ensureHljs(); } catch { /* 用纯文本显示 */ }
+        }
         if (typeof hljs !== 'undefined') {
           try {
             if (hljs.getLanguage(lang)) {
@@ -1806,6 +1855,18 @@
     document.head.appendChild(l);
   }
 
+  // 代码高亮按需加载：只在打开代码文件时拉取（1MB，避免拖慢首屏）
+  let hljsPromise = null;
+  function ensureHljs() {
+    if (typeof window.hljs !== 'undefined') return Promise.resolve();
+    if (!hljsPromise) {
+      hljsPromise = loadScriptOnce('vendor/highlightjs/highlight.js/highlight.min.js')
+        .then(() => loadScriptOnce('vendor/highlightjs/highlight.js/third-languages.js'))
+        .catch((e) => { hljsPromise = null; throw e; });
+    }
+    return hljsPromise;
+  }
+
   function cherryThemeName() {
     return resolveTheme() === 'dark' ? 'dark' : 'default';
   }
@@ -1863,6 +1924,8 @@
           locale: 'zh_CN',
           externals: { katex: window.katex },
           themeSettings: { mainTheme: cherryThemeName(), codeBlockTheme: 'default', inlineCodeTheme: 'red' },
+          // 手机上默认只显示编辑区（双栏在窄屏无法使用），需要预览时点工具栏「预览」切换
+          editor: { defaultModel: isMobileLayout() ? 'editOnly' : 'edit&preview' },
           engine: {
             global: { urlProcessor: cherryUrlProcessor },
             syntax: {
@@ -3423,15 +3486,31 @@
     }
   }
 
-  // ---------- 侧栏折叠 ----------
+  // ---------- 侧栏折叠 / 移动端抽屉 ----------
+  const mqMobile = window.matchMedia ? window.matchMedia('(max-width: 820px)') : null;
+  function isMobileLayout() { return !!(mqMobile && mqMobile.matches); }
+  function closeMobileSidebar() { document.body.classList.remove('sidebar-open'); }
+
   function applySidebarState() {
     const layout = $('#layout');
-    if (layout) layout.classList.toggle('sidebar-collapsed', !!ui.sidebarCollapsed);
+    if (!layout) return;
+    if (isMobileLayout()) {
+      // 手机上侧栏是抽屉：忽略桌面端的“收起”状态
+      layout.classList.remove('sidebar-collapsed');
+      closeMobileSidebar();
+    } else {
+      document.body.classList.remove('sidebar-open');
+      layout.classList.toggle('sidebar-collapsed', !!ui.sidebarCollapsed);
+    }
     const btn = $('#btn-toggle-sidebar');
-    if (btn) btn.title = ui.sidebarCollapsed ? '展开笔记目录' : '收起笔记目录';
+    if (btn) btn.title = isMobileLayout() ? '打开笔记目录' : (ui.sidebarCollapsed ? '展开笔记目录' : '收起笔记目录');
   }
 
   function toggleSidebar() {
+    if (isMobileLayout()) {
+      document.body.classList.toggle('sidebar-open');
+      return;
+    }
     ui.sidebarCollapsed = !ui.sidebarCollapsed;
     saveUI();
     applySidebarState();
@@ -3572,6 +3651,16 @@
     });
     $('#btn-settings-ok').addEventListener('click', saveSettings);
     $('#btn-settings-cancel').addEventListener('click', () => $('#dialog-settings').classList.add('hidden'));
+    const logoutBtn = $('#btn-logout');
+    if (logoutBtn) {
+      logoutBtn.addEventListener('click', async () => {
+        await api('/api/logout', { method: 'POST' }).catch(() => {});
+        if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+          navigator.serviceWorker.controller.postMessage({ type: 'clear-caches' });
+        }
+        location.replace('/login.html');
+      });
+    }
 
     // 自动更新
     $('#btn-update').addEventListener('click', openUpdateDialog);
@@ -3637,6 +3726,11 @@
     // v1.3: 双链图
     $('#btn-show-links').addEventListener('click', openLinkGraph);
     $('#btn-toggle-sidebar').addEventListener('click', toggleSidebar);
+    const sidebarOverlay = $('#sidebar-overlay');
+    if (sidebarOverlay) sidebarOverlay.addEventListener('click', closeMobileSidebar);
+    if (mqMobile && mqMobile.addEventListener) {
+      mqMobile.addEventListener('change', () => applySidebarState());
+    }
     $('#btn-links-close').addEventListener('click', () => $('#dialog-links').classList.add('hidden'));
 
     // 复习评分面板
@@ -3724,6 +3818,15 @@
       toast('加载失败: ' + e.message, true);
     }
     await restoreView();
+    // PWA 快捷方式（manifest shortcuts）：?action=new / ?action=search
+    try {
+      const action = new URLSearchParams(location.search).get('action');
+      if (action) {
+        history.replaceState(null, '', location.pathname);
+        if (action === 'new') newNote();
+        else if (action === 'search') $('#search-input')?.focus();
+      }
+    } catch { /* 忽略 */ }
     // 云端同步状态轮询（15 秒）：同步到新内容时自动刷新目录树
     if (state.config?.cloud?.enabled) {
       refreshCloudStatus(true);

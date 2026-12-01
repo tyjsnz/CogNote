@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#0071e3">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<title>登录 · Cognote</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<style>
+  :root {
+    --bg: #f5f5f7;
+    --panel: #ffffff;
+    --text: #1d1d1f;
+    --muted: #6e6e73;
+    --border: rgba(0, 0, 0, .1);
+    --accent: #0071e3;
+    --accent-hover: #0068cf;
+    --danger: #d70015;
+    --shadow: 0 18px 60px rgba(0, 0, 0, .12);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161618;
+      --panel: #232326;
+      --text: #f5f5f7;
+      --muted: #98989d;
+      --border: rgba(255, 255, 255, .12);
+      --accent: #0a84ff;
+      --accent-hover: #2694ff;
+      --danger: #ff453a;
+      --shadow: 0 18px 60px rgba(0, 0, 0, .55);
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+    background:
+      radial-gradient(1200px 600px at 15% -10%, rgba(0, 113, 227, .16), transparent 60%),
+      radial-gradient(900px 500px at 110% 20%, rgba(90, 200, 250, .14), transparent 55%),
+      var(--bg);
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    padding-bottom: calc(24px + env(safe-area-inset-bottom));
+    -webkit-font-smoothing: antialiased;
+  }
+  .card {
+    width: 100%;
+    max-width: 380px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    box-shadow: var(--shadow);
+    padding: 30px 26px 26px;
+  }
+  .logo { font-size: 40px; line-height: 1; text-align: center; }
+  h1 { font-size: 19px; text-align: center; margin-top: 10px; letter-spacing: -.2px; }
+  .sub { color: var(--muted); font-size: 13px; text-align: center; margin-top: 6px; line-height: 1.5; }
+  form { margin-top: 22px; }
+  .field { position: relative; }
+  input[type="password"], input[type="text"] {
+    width: 100%;
+    padding: 13px 46px 13px 14px;
+    font-size: 16px; /* iOS 小于 16px 会触发缩放 */
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: transparent;
+    color: var(--text);
+    font-family: inherit;
+    outline: none;
+    transition: border-color .2s, box-shadow .2s;
+    -webkit-appearance: none;
+  }
+  input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0, 113, 227, .16); }
+  .eye {
+    position: absolute;
+    right: 6px; top: 50%;
+    transform: translateY(-50%);
+    border: none; background: transparent;
+    font-size: 17px; padding: 8px;
+    cursor: pointer; color: var(--muted);
+    line-height: 1;
+  }
+  button.submit {
+    width: 100%;
+    margin-top: 14px;
+    padding: 13px;
+    font-size: 15px;
+    font-weight: 600;
+    color: #fff;
+    background: var(--accent);
+    border: none;
+    border-radius: 12px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: background .2s, opacity .2s;
+  }
+  button.submit:hover { background: var(--accent-hover); }
+  button.submit:disabled { opacity: .55; cursor: default; }
+  .err {
+    margin-top: 12px;
+    font-size: 13px;
+    color: var(--danger);
+    text-align: center;
+    min-height: 18px;
+  }
+  .foot {
+    margin-top: 22px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+    text-align: center;
+    line-height: 1.6;
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">📚</div>
+    <h1>Cognote</h1>
+    <p class="sub">此实例已开启访问保护，请输入口令继续</p>
+    <form id="login-form" autocomplete="on">
+      <div class="field">
+        <input id="password" name="password" type="password" placeholder="访问口令" autocomplete="current-password" autofocus required>
+        <button type="button" class="eye" id="toggle-eye" title="显示 / 隐藏口令">👁</button>
+      </div>
+      <button type="submit" class="submit" id="submit-btn">登录</button>
+      <div class="err" id="err" role="alert"></div>
+    </form>
+    <div class="foot">登录状态会保留 30 天<br>手机可「添加到主屏幕」当作 App 使用</div>
+  </div>
+<script>
+(function () {
+  'use strict';
+  const form = document.getElementById('login-form');
+  const input = document.getElementById('password');
+  const btn = document.getElementById('submit-btn');
+  const err = document.getElementById('err');
+  const eye = document.getElementById('toggle-eye');
+
+  eye.addEventListener('click', () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    eye.textContent = show ? '🙈' : '👁';
+    input.focus();
+  });
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    const password = input.value;
+    if (!password) { err.textContent = '请输入口令'; return; }
+    btn.disabled = true;
+    btn.textContent = '登录中…';
+    try {
+      const res = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        err.textContent = data.error || ('登录失败（HTTP ' + res.status + '）');
+        btn.disabled = false;
+        btn.textContent = '登录';
+        input.select();
+        return;
+      }
+      location.replace('/');
+    } catch (e2) {
+      err.textContent = '网络错误：' + e2.message;
+      btn.disabled = false;
+      btn.textContent = '登录';
+    }
+  });
+
+  // 已登录时直接进入
+  fetch('/api/auth').then((r) => r.json()).then((d) => {
+    if (d && d.enabled && d.authenticated) location.replace('/');
+  }).catch(() => {});
+})();
+</script>
+</body>
+</html>
