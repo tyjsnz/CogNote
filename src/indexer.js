@@ -4,9 +4,51 @@ const path = require('node:path');
 const { tokenCountMap } = require('./tokenize');
 
 const MD_RE = /\.md$/i;
+// 索引缓存分片数：把倒排索引拆成多个小文件，启动时逐片加载、逐片让出事件循环，
+// 避免一次性 JSON.parse 上百 MB 缓存把主线程卡住数秒。
+const SHARD_COUNT = 32;
+const DOC_SHARD_COUNT = 8;
 // 支持索引的代码文件类型
 const CODE_RE = /\.(js|jsx|ts|tsx|mjs|cjs|py|c|cpp|h|hpp|java|go|rs|sh|bash|zsh|json|yaml|yml|toml|xml|html|htm|css|scss|less|sql|csv|log|env|vue|svelte|rb|php|swift|kt|scala|lua|r|pl|ex|exs|erl|hs|ml|fs|clj|lisp|el|vim|proto|graphql|gql|tf|hcl|ini|cfg|conf|properties|gradle|cmake|makefile|mk)$/i;
 const ALL_SUPPORTED_RE = /\.(md|pdf|txt|png|jpe?g|gif|webp|svg|docx?|xlsx?|pptx?|js|jsx|ts|tsx|mjs|cjs|py|c|cpp|h|hpp|java|go|rs|sh|bash|zsh|json|yaml|yml|toml|xml|html|htm|css|scss|less|sql|csv|log|env|gitignore|dockerignore|vue|svelte|rb|php|swift|kt|scala|lua|r|pl|ex|exs|erl|hs|ml|fs|clj|lisp|el|vim|proto|graphql|gql|tf|hcl|ini|cfg|conf|properties|gradle|cmake|makefile|mk)$/i;
+
+const yieldNow = () => new Promise((resolve) => setImmediate(resolve));
+
+// 索引分片文件路径：index.json → index.postings-0.json / index.docs-0.json
+function shardPath(indexPath, shard) {
+  const dir = path.dirname(indexPath);
+  const base = path.basename(indexPath);
+  const stem = base.toLowerCase().endsWith('.json') ? base.slice(0, -5) : base;
+  return path.join(dir, stem + '.postings-' + shard + '.json');
+}
+function docShardPath(indexPath, shard) {
+  const dir = path.dirname(indexPath);
+  const base = path.basename(indexPath);
+  const stem = base.toLowerCase().endsWith('.json') ? base.slice(0, -5) : base;
+  return path.join(dir, stem + '.docs-' + shard + '.json');
+}
+
+function hashString(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+function shardOfToken(token) {
+  return hashString(token) % SHARD_COUNT;
+}
+
+function docTokenSet(doc) {
+  if (doc.tokens) return doc.tokens;
+  const set = new Set();
+  for (const map of [doc.titleT, doc.tagT, doc.headT, doc.bodyT]) {
+    if (!map) continue;
+    for (const tok of map.keys()) set.add(tok);
+  }
+  return set;
+}
 
 function parseFrontmatter(content) {
   const tags = [];
@@ -97,6 +139,8 @@ class Indexer {
     this.prefixActive = this.scope.length > 1;
     this.ignoreDirs = new Set(opts.ignoreDirs || ['.git', 'node_modules', 'img', 'images', '.obsidian']);
     this.maxSizeBytes = (opts.maxFileSizeKb || 2048) * 1024;
+    // 索引缓存文件（index.json / index.docs-*.json / index.postings-*.json）不能反过来被扫描
+    this.indexPath = opts.indexPath ? path.resolve(opts.indexPath) : '';
     this.docs = new Map();   // key -> doc
     this.index = new Map();  // token  -> Map(key -> {t,g,h,b})
     this.errors = [];
@@ -140,6 +184,15 @@ class Indexer {
     return this.ignoreDirs.has(dirName);
   }
 
+  _isCacheFile(absPath) {
+    if (!this.indexPath) return false;
+    if (path.dirname(absPath) !== path.dirname(this.indexPath)) return false;
+    const base = path.basename(this.indexPath);
+    const stem = base.toLowerCase().endsWith('.json') ? base.slice(0, -5) : base;
+    const name = path.basename(absPath);
+    return name === base || name.startsWith(stem + '.docs-') || name.startsWith(stem + '.postings-');
+  }
+
   scan() {
     const files = this._walk();
     for (const absPath of files) {
@@ -169,7 +222,7 @@ class Indexer {
         if (e.isDirectory()) {
           if (this.isIgnoredDir(e.name)) continue;
           stack.push(full);
-        } else if (e.isFile() && ALL_SUPPORTED_RE.test(e.name)) {
+        } else if (e.isFile() && !this._isCacheFile(full) && ALL_SUPPORTED_RE.test(e.name)) {
           out.push(full);
         } else if (e.isSymbolicLink()) {
           let st;
@@ -189,7 +242,7 @@ class Indexer {
             if (visited.has(real)) continue;
             visited.add(real);
             stack.push(full);
-          } else if (st.isFile() && ALL_SUPPORTED_RE.test(e.name)) {
+          } else if (st.isFile() && !this._isCacheFile(full) && ALL_SUPPORTED_RE.test(e.name)) {
             out.push(full);
           }
         }
@@ -198,22 +251,14 @@ class Indexer {
     return out;
   }
 
-  _parse(absPath) {
+  _parseWith(absPath, st, content) {
     const relPath = this.keyForAbs(absPath);
     if (!relPath) return null;
-    let st;
-    try {
-      st = fs.statSync(absPath);
-    } catch (err) {
-      this.errors.push(`${relPath}: ${err.message}`);
-      return null;
-    }
     const isMd = MD_RE.test(absPath);
     const isCode = CODE_RE.test(absPath);
     // macOS 云盘/NAS 的「未下载」占位文件（blocks=0 但 size>0）：读取会长时间超时，
     // 这里只登记元信息，正文留空；下载落地后「重新扫描」即可补全全文索引
-    const isPlaceholder = st.size > 0 && st.blocks === 0;
-    if (isPlaceholder) {
+    if (content === null) {
       const title = path.basename(relPath).replace(/\.[^.]+$/, '');
       return {
         relPath,
@@ -232,13 +277,6 @@ class Indexer {
         headT: new Map(),
         bodyT: new Map(),
       };
-    }
-    let content;
-    try {
-      content = fs.readFileSync(absPath, 'utf8');
-    } catch (err) {
-      this.errors.push(`${relPath}: ${err.message}`);
-      return null;
     }
     let tags = [];
     let body = content;
@@ -280,16 +318,74 @@ class Indexer {
     };
   }
 
-  _indexFile(absPath) {
-    const doc = this._parse(absPath);
+  _parse(absPath) {
+    const relPath = this.keyForAbs(absPath);
+    if (!relPath) return null;
+    let st;
+    try {
+      st = fs.statSync(absPath);
+    } catch (err) {
+      this.errors.push(`${relPath}: ${err.message}`);
+      return null;
+    }
+    const isPlaceholder = st.size > 0 && st.blocks === 0;
+    if (isPlaceholder) return this._parseWith(absPath, st, null);
+    let content;
+    try {
+      content = fs.readFileSync(absPath, 'utf8');
+    } catch (err) {
+      this.errors.push(`${relPath}: ${err.message}`);
+      return null;
+    }
+    return this._parseWith(absPath, st, content);
+  }
+
+  async _parseAsync(absPath) {
+    const relPath = this.keyForAbs(absPath);
+    if (!relPath) return null;
+    let st;
+    try {
+      st = await fsp.stat(absPath);
+    } catch (err) {
+      this.errors.push(`${relPath}: ${err.message}`);
+      return null;
+    }
+    const isPlaceholder = st.size > 0 && st.blocks === 0;
+    if (isPlaceholder) return this._parseWith(absPath, st, null);
+    let content;
+    try {
+      content = await fsp.readFile(absPath, 'utf8');
+    } catch (err) {
+      this.errors.push(`${relPath}: ${err.message}`);
+      return null;
+    }
+    return this._parseWith(absPath, st, content);
+  }
+
+  _indexDoc(doc) {
     if (!doc) return null;
     this._removeDoc(doc.relPath);
     this.docs.set(doc.relPath, doc);
-    for (const [tok, cnt] of doc.titleT) this._addPosting(tok, doc.relPath, { t: cnt });
-    for (const [tok, cnt] of doc.tagT) this._addPosting(tok, doc.relPath, { g: cnt });
-    for (const [tok, cnt] of doc.headT) this._addPosting(tok, doc.relPath, { h: cnt });
-    for (const [tok, cnt] of doc.bodyT) this._addPosting(tok, doc.relPath, { b: cnt });
+    const tokens = new Set();
+    for (const [tok, cnt] of doc.titleT) { this._addPosting(tok, doc.relPath, { t: cnt }); tokens.add(tok); }
+    for (const [tok, cnt] of doc.tagT) { this._addPosting(tok, doc.relPath, { g: cnt }); tokens.add(tok); }
+    for (const [tok, cnt] of doc.headT) { this._addPosting(tok, doc.relPath, { h: cnt }); tokens.add(tok); }
+    for (const [tok, cnt] of doc.bodyT) { this._addPosting(tok, doc.relPath, { b: cnt }); tokens.add(tok); }
+    // 每个文档只保留 token 集合（删除/重建时用），不再长期保留四份带计数的 Map，降低内存占用
+    doc.tokens = tokens;
+    delete doc.titleT;
+    delete doc.tagT;
+    delete doc.headT;
+    delete doc.bodyT;
     return doc;
+  }
+
+  _indexFile(absPath) {
+    return this._indexDoc(this._parse(absPath));
+  }
+
+  async _indexFileAsync(absPath) {
+    return this._indexDoc(await this._parseAsync(absPath));
   }
 
   _addPosting(tok, relPath, fields) {
@@ -309,7 +405,7 @@ class Indexer {
   _removeDoc(relPath) {
     const doc = this.docs.get(relPath);
     if (doc) {
-      for (const tok of new Set([...doc.titleT.keys(), ...doc.tagT.keys(), ...doc.headT.keys(), ...doc.bodyT.keys()])) {
+      for (const tok of docTokenSet(doc)) {
         const map = this.index.get(tok);
         if (map) {
           map.delete(relPath);
@@ -380,40 +476,64 @@ class Indexer {
     };
   }
 
-  // v1.1: 保存索引到磁盘
-  save(indexPath) {
-    const data = {
-      version: 2,
-      savedAt: Date.now(),
-      // 索引的根目录集合：与当前配置不一致时调用方应放弃缓存并全量重建
-      scope: this.scope,
-      docs: {},
-      index: {},
+  _manifestDoc(doc) {
+    return {
+      relPath: doc.relPath,
+      title: doc.title,
+      tags: doc.tags,
+      size: doc.size,
+      mtimeMs: doc.mtimeMs,
+      headings: doc.headings,
+      links: doc.links || [],
+      tokens: [...docTokenSet(doc)],
+      placeholder: !!doc.placeholder,
     };
-    // 保存文档元数据（不保存 content/body 全文，只保存元信息）
+  }
+
+  _buildShardTokens() {
+    const shards = Array.from({ length: SHARD_COUNT }, () => []);
+    for (const token of this.index.keys()) shards[shardOfToken(token)].push(token);
+    return shards;
+  }
+
+  _buildDocShards() {
+    const shards = Array.from({ length: DOC_SHARD_COUNT }, () => ({}));
     for (const [relPath, doc] of this.docs) {
-      data.docs[relPath] = {
-        relPath: doc.relPath,
-        title: doc.title,
-        tags: doc.tags,
-        size: doc.size,
-        mtimeMs: doc.mtimeMs,
-        headings: doc.headings,
-        links: doc.links || [],
-        titleT: [...doc.titleT.entries()],
-        tagT: [...doc.tagT.entries()],
-        headT: [...doc.headT.entries()],
-        bodyT: [...doc.bodyT.entries()],
-        placeholder: !!doc.placeholder,
-      };
+      shards[hashString(relPath) % DOC_SHARD_COUNT][relPath] = this._manifestDoc(doc);
     }
-    // 保存倒排索引
-    for (const [token, map] of this.index) {
-      data.index[token] = [...map.entries()];
-    }
+    return shards;
+  }
+
+  // v3: 文档清单分片 + 倒排索引分片，启动时逐片异步加载
+  save(indexPath) {
+    const savedAt = Date.now();
+    const manifest = {
+      version: 3,
+      savedAt,
+      scope: this.scope,
+      shardCount: SHARD_COUNT,
+      docShardCount: DOC_SHARD_COUNT,
+    };
+    const docShards = this._buildDocShards();
+    const shards = this._buildShardTokens();
     try {
-      fs.writeFileSync(indexPath, JSON.stringify(data), 'utf8');
-      return { ok: true, docs: this.docs.size, tokens: this.index.size };
+      for (let i = 0; i < DOC_SHARD_COUNT; i++) {
+        fs.writeFileSync(docShardPath(indexPath, i), JSON.stringify(docShards[i]), 'utf8');
+      }
+      for (let i = 0; i < SHARD_COUNT; i++) {
+        const obj = {};
+        for (const token of shards[i]) obj[token] = [...this.index.get(token).entries()];
+        fs.writeFileSync(shardPath(indexPath, i), JSON.stringify(obj), 'utf8');
+      }
+      // 清单最后写：清单存在就代表分片已写完
+      fs.writeFileSync(indexPath, JSON.stringify(manifest), 'utf8');
+      return {
+        ok: true,
+        docs: this.docs.size,
+        tokens: this.index.size,
+        shards: SHARD_COUNT,
+        docShards: DOC_SHARD_COUNT,
+      };
     } catch (err) {
       return { ok: false, error: err.message };
     }
@@ -481,42 +601,70 @@ class Indexer {
     return true;
   }
 
-  // v1.1: 从磁盘加载索引
+  _docFromManifest(d) {
+    const tokens = Array.isArray(d.tokens) ? d.tokens : [
+      ...(d.titleT || []).map((x) => x[0]),
+      ...(d.tagT || []).map((x) => x[0]),
+      ...(d.headT || []).map((x) => x[0]),
+      ...(d.bodyT || []).map((x) => x[0]),
+    ];
+    return {
+      relPath: d.relPath,
+      title: d.title,
+      tags: d.tags,
+      size: d.size,
+      mtimeMs: d.mtimeMs,
+      headings: d.headings,
+      links: d.links || [],
+      tokens: new Set(tokens),
+      placeholder: !!d.placeholder,
+    };
+  }
+
+  _loadDocsFromManifest(data, indexPath) {
+    this.docs.clear();
+    this.index.clear();
+    if (data.version >= 3 && data.docShardCount > 0 && !data.docs) {
+      for (let i = 0; i < data.docShardCount; i++) {
+        const obj = JSON.parse(fs.readFileSync(docShardPath(indexPath, i), 'utf8'));
+        for (const [relPath, d] of Object.entries(obj)) this.docs.set(relPath, this._docFromManifest(d));
+      }
+      return;
+    }
+    for (const [relPath, d] of Object.entries(data.docs || {})) {
+      this.docs.set(relPath, this._docFromManifest(d));
+    }
+  }
+
+  _loadLegacyIndex(data) {
+    for (const [token, entries] of Object.entries(data.index)) {
+      this.index.set(token, new Map(entries));
+    }
+  }
+
+  // v3: 从磁盘加载索引（同步版，仅兼容旧调用；启动主流程用 loadAsync 分批加载）
   load(indexPath) {
     try {
-      const raw = fs.readFileSync(indexPath, 'utf8');
-      const data = JSON.parse(raw);
-      if (!data.docs || !data.index) return { ok: false, error: '索引格式无效' };
-      // 缓存版本过低（v1 的 links 含 URL 编码/旧前缀语义）→ 放弃缓存并全量重建
+      const data = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+      if (!data.docs && !data.docShardCount && !data.index && !data.shardCount) return { ok: false, error: '索引格式无效' };
       if (!data.version || data.version < 2) return { ok: false, error: '索引缓存版本过旧' };
-      this.docs.clear();
-      this.index.clear();
-      for (const [relPath, d] of Object.entries(data.docs)) {
-        this.docs.set(relPath, {
-          relPath: d.relPath,
-          title: d.title,
-          tags: d.tags,
-          size: d.size,
-          mtimeMs: d.mtimeMs,
-          headings: d.headings,
-          links: d.links || [],
-          titleT: new Map(d.titleT),
-          tagT: new Map(d.tagT),
-          headT: new Map(d.headT),
-          bodyT: new Map(d.bodyT),
-          placeholder: !!d.placeholder,
-        });
-      }
-      for (const [token, entries] of Object.entries(data.index)) {
-        this.index.set(token, new Map(entries));
+      this._loadDocsFromManifest(data, indexPath);
+      if (data.version < 3 || !data.shardCount) {
+        this._loadLegacyIndex(data);
+      } else {
+        for (let i = 0; i < data.shardCount; i++) {
+          const obj = JSON.parse(fs.readFileSync(shardPath(indexPath, i), 'utf8'));
+          for (const [token, entries] of Object.entries(obj)) this.index.set(token, new Map(entries));
+        }
       }
       return {
         ok: true,
         docs: this.docs.size,
         tokens: this.index.size,
         savedAt: data.savedAt,
-        // 缓存建立时索引的根目录集合；旧版本索引没有该字段，视为 [notesDir]
         scope: Array.isArray(data.scope) ? data.scope : null,
+        shards: data.version >= 3 ? (data.shardCount || 0) : 0,
+        legacy: data.version < 3,
       };
     } catch (err) {
       return { ok: false, error: err.message };
@@ -600,7 +748,7 @@ class Indexer {
         if (e.isDirectory()) {
           if (this.isIgnoredDir(e.name)) continue;
           stack.push(full);
-        } else if (e.isFile() && ALL_SUPPORTED_RE.test(e.name)) {
+        } else if (e.isFile() && !this._isCacheFile(full) && ALL_SUPPORTED_RE.test(e.name)) {
           out.push(full);
         } else if (e.isSymbolicLink()) {
           let st;
@@ -620,7 +768,7 @@ class Indexer {
             if (visited.has(real)) continue;
             visited.add(real);
             stack.push(full);
-          } else if (st.isFile() && ALL_SUPPORTED_RE.test(e.name)) {
+          } else if (st.isFile() && !this._isCacheFile(full) && ALL_SUPPORTED_RE.test(e.name)) {
             out.push(full);
           }
         }
@@ -634,9 +782,9 @@ class Indexer {
     const files = await this._walkAsync();
     this.progress = { phase: 'index', done: 0, total: files.length };
     for (let i = 0; i < files.length; i++) {
-      this._indexFile(files[i]);
+      await this._indexFileAsync(files[i]);
       this.progress.done = i + 1;
-      if (i % 4 === 3) await new Promise((r) => setImmediate(r));
+      if (i % 8 === 7) await yieldNow();
     }
     this.progress = null;
     return {
@@ -650,7 +798,6 @@ class Indexer {
     const files = await this._walkAsync();
     const currentPaths = new Set();
     let added = 0, updated = 0, removed = 0;
-    let n = 0;
     this.progress = { phase: 'diff', done: 0, total: this.docs.size + files.length };
     let checked = 0;
     for (const [relPath, doc] of this.docs) {
@@ -665,12 +812,12 @@ class Indexer {
         this._removeDoc(relPath);
         removed++;
       } else if (Math.abs(st.mtimeMs - doc.mtimeMs) > 100) {
-        this._indexFile(absPath);
+        await this._indexFileAsync(absPath);
         updated++;
       }
       if (++checked % 50 === 0) {
         this.progress.done = checked;
-        await new Promise((r) => setImmediate(r));
+        await yieldNow();
       }
     }
     for (let i = 0; i < files.length; i++) {
@@ -678,11 +825,11 @@ class Indexer {
       const relPath = this.keyForAbs(absPath);
       currentPaths.add(relPath);
       if (!this.docs.has(relPath)) {
-        this._indexFile(absPath);
+        await this._indexFileAsync(absPath);
         added++;
-        if (i % 4 === 3) await new Promise((r) => setImmediate(r));
       }
       this.progress.done = checked + i + 1;
+      if (i % 8 === 7) await yieldNow();
     }
     this.progress = null;
     return { total: this.docs.size, added, updated, removed, errors: this.errors.length };
@@ -692,97 +839,113 @@ class Indexer {
     try {
       const raw = await fsp.readFile(indexPath, 'utf8');
       const data = JSON.parse(raw);
-      if (!data.docs || !data.index) return { ok: false, error: '索引格式无效' };
+      if (!data.docs && !data.docShardCount && !data.index && !data.shardCount) return { ok: false, error: '索引格式无效' };
       if (!data.version || data.version < 2) return { ok: false, error: '索引缓存版本过旧' };
       this.docs.clear();
       this.index.clear();
-      let n = 0;
-      for (const [relPath, d] of Object.entries(data.docs)) {
-        this.docs.set(relPath, {
-          relPath: d.relPath,
-          title: d.title,
-          tags: d.tags,
-          size: d.size,
-          mtimeMs: d.mtimeMs,
-          headings: d.headings,
-          links: d.links || [],
-          titleT: new Map(d.titleT),
-          tagT: new Map(d.tagT),
-          headT: new Map(d.headT),
-          bodyT: new Map(d.bodyT),
-          placeholder: !!d.placeholder,
-        });
-        if (++n % 200 === 0) await new Promise((r) => setImmediate(r));
+      const hasDocShards = data.version >= 3 && data.docShardCount > 0 && !data.docs;
+      if (hasDocShards) {
+        this.progress = { phase: 'docs', done: 0, total: data.docShardCount };
+        for (let i = 0; i < data.docShardCount; i++) {
+          const text = await fsp.readFile(docShardPath(indexPath, i), 'utf8');
+          const obj = JSON.parse(text);
+          for (const [relPath, d] of Object.entries(obj)) this.docs.set(relPath, this._docFromManifest(d));
+          this.progress.done = i + 1;
+          await yieldNow();
+        }
+      } else {
+        const docEntries = Object.entries(data.docs || {});
+        this.progress = { phase: 'docs', done: 0, total: docEntries.length };
+        let docN = 0;
+        for (const [relPath, d] of docEntries) {
+          this.docs.set(relPath, this._docFromManifest(d));
+          if (++docN % 200 === 0) {
+            this.progress.done = docN;
+            await yieldNow();
+          }
+        }
+        this.progress.done = docEntries.length;
       }
-      n = 0;
-      for (const [token, entries] of Object.entries(data.index)) {
-        this.index.set(token, new Map(entries));
-        if (++n % 500 === 0) await new Promise((r) => setImmediate(r));
+
+      const isV3 = data.version >= 3 && data.shardCount > 0;
+      if (isV3) {
+        // v3：倒排索引分成多个小文件，逐片读取/解析，片与片之间让出事件循环
+        const total = data.shardCount;
+        this.progress = { phase: 'load', done: 0, total };
+        for (let i = 0; i < total; i++) {
+          const text = await fsp.readFile(shardPath(indexPath, i), 'utf8');
+          const obj = JSON.parse(text);
+          for (const [token, entries] of Object.entries(obj)) {
+            this.index.set(token, new Map(entries));
+          }
+          this.progress.done = i + 1;
+          await yieldNow();
+        }
+      } else {
+        // v2：兼容旧的单文件缓存，首次加载后由启动流程改存为 v3
+        const entries = Object.entries(data.index);
+        this.progress = { phase: 'load', done: 0, total: entries.length };
+        let n = 0;
+        for (const [token, list] of entries) {
+          this.index.set(token, new Map(list));
+          if (++n % 1000 === 0) {
+            this.progress.done = n;
+            await yieldNow();
+          }
+        }
       }
+      this.progress = null;
       return {
         ok: true,
         docs: this.docs.size,
         tokens: this.index.size,
         savedAt: data.savedAt,
         scope: Array.isArray(data.scope) ? data.scope : null,
+        shards: isV3 ? data.shardCount : 0,
+        legacy: !isV3,
+      };
+    } catch (err) {
+      this.progress = null;
+      return { ok: false, error: err.message };
+    }
+  }
+
+  // v3 保存：分片写盘，避免一次性 JSON.stringify 上百 MB 长时间阻塞
+  async saveAsync(indexPath) {
+    const savedAt = Date.now();
+    const manifest = {
+      version: 3,
+      savedAt,
+      scope: this.scope,
+      shardCount: SHARD_COUNT,
+      docShardCount: DOC_SHARD_COUNT,
+    };
+    const docShards = this._buildDocShards();
+    const shards = this._buildShardTokens();
+    try {
+      for (let i = 0; i < DOC_SHARD_COUNT; i++) {
+        await fsp.writeFile(docShardPath(indexPath, i), JSON.stringify(docShards[i]), 'utf8');
+        await yieldNow();
+      }
+      for (let i = 0; i < SHARD_COUNT; i++) {
+        const obj = {};
+        for (const token of shards[i]) obj[token] = [...this.index.get(token).entries()];
+        await fsp.writeFile(shardPath(indexPath, i), JSON.stringify(obj), 'utf8');
+        if (i % 2 === 1) await yieldNow();
+      }
+      // 清单最后写：清单存在就代表分片已写完
+      await fsp.writeFile(indexPath, JSON.stringify(manifest), 'utf8');
+      return {
+        ok: true,
+        docs: this.docs.size,
+        tokens: this.index.size,
+        shards: SHARD_COUNT,
+        docShards: DOC_SHARD_COUNT,
       };
     } catch (err) {
       return { ok: false, error: err.message };
     }
   }
-
-  // 流式写盘：分批写出，避免一次性 JSON.stringify 上百 MB 长时间阻塞
-  async saveAsync(indexPath) {
-    const stream = fs.createWriteStream(indexPath, 'utf8');
-    let streamErr = null;
-    stream.on('error', (e) => { streamErr = e; });
-    const write = (s) => new Promise((resolve) => {
-      if (stream.write(s)) resolve();
-      else stream.once('drain', resolve);
-    });
-    const yieldNow = () => new Promise((r) => setImmediate(r));
-    try {
-      await write('{"version":2,"savedAt":' + Date.now() + ',"scope":' + JSON.stringify(this.scope) + ',"docs":{');
-      let n = 0;
-      let first = true;
-      for (const [relPath, doc] of this.docs) {
-        const item = {
-          relPath: doc.relPath,
-          title: doc.title,
-          tags: doc.tags,
-          size: doc.size,
-          mtimeMs: doc.mtimeMs,
-          headings: doc.headings,
-          links: doc.links || [],
-          titleT: [...doc.titleT.entries()],
-          tagT: [...doc.tagT.entries()],
-          headT: [...doc.headT.entries()],
-          bodyT: [...doc.bodyT.entries()],
-          placeholder: !!doc.placeholder,
-        };
-        await write((first ? '' : ',') + JSON.stringify(relPath) + ':' + JSON.stringify(item));
-        first = false;
-        if (++n % 100 === 0) await yieldNow();
-        if (streamErr) throw streamErr;
-      }
-      await write('},"index":{');
-      n = 0;
-      first = true;
-      for (const [token, map] of this.index) {
-        await write((first ? '' : ',') + JSON.stringify(token) + ':' + JSON.stringify([...map.entries()]));
-        first = false;
-        if (++n % 500 === 0) await yieldNow();
-        if (streamErr) throw streamErr;
-      }
-      await write('}}');
-      await new Promise((resolve, reject) => stream.end((err) => (err ? reject(err) : resolve())));
-      if (streamErr) throw streamErr;
-      return { ok: true, docs: this.docs.size, tokens: this.index.size };
-    } catch (err) {
-      try { stream.destroy(); } catch {}
-      return { ok: false, error: err.message };
-    }
-  }
 }
 
-module.exports = { Indexer, parseFrontmatter, extractTitle };
+module.exports = { Indexer, parseFrontmatter, extractTitle, SHARD_COUNT };

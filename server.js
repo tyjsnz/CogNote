@@ -371,7 +371,7 @@ const cloudSync = new CloudSync({
     }
     if (touched) {
       search = new SearchEngine(indexer);
-      try { indexer.save(INDEX_PATH); } catch {}
+      scheduleIndexSave();
     }
   },
 });
@@ -429,13 +429,45 @@ function prepareIndexerLight() {
   }
   config.notesDir = dirs[0];
   const scope = indexScopeFor(dirs);
-  indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope });
+  indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope, indexPath: INDEX_PATH });
   search = new SearchEngine(indexer);
   initReview();
   console.log(`[Cognote] 索引范围: ${indexer.scope.length} 个目录${indexer.prefixActive ? '（key 带目录前缀）' : ''}`);
 }
 
 let indexing = false;
+let indexCacheReady = false;
+
+// 索引写盘防抖：每次保存 100+ MB 时不再同步阻塞请求线程；短时间内多次改动只写一次。
+let indexSaveTimer = null;
+let indexSaveRunning = false;
+let indexSaveDirty = false;
+function scheduleIndexSave(delay = 1200) {
+  indexSaveDirty = true;
+  // 启动扫描/重建期间先不写盘，结束后统一保存，避免与重建的 saveAsync 互相覆盖
+  if (indexing) return;
+  if (indexSaveTimer) clearTimeout(indexSaveTimer);
+  indexSaveTimer = setTimeout(() => {
+    indexSaveTimer = null;
+    flushIndexSave().catch((err) => console.error('[Cognote] 索引保存失败: ' + err.message));
+  }, delay);
+  if (indexSaveTimer.unref) indexSaveTimer.unref();
+}
+async function flushIndexSave() {
+  if (indexSaveRunning) return;
+  indexSaveRunning = true;
+  try {
+    while (indexSaveDirty) {
+      indexSaveDirty = false;
+      const idx = indexer;
+      const r = await idx.saveAsync(INDEX_PATH);
+      if (r && r.ok === false) console.error('[Cognote] 索引保存失败: ' + r.error);
+    }
+  } finally {
+    indexSaveRunning = false;
+  }
+}
+
 function startIndexingInBackground() {
   if (indexing) return;
   indexing = true;
@@ -456,6 +488,8 @@ function startIndexingInBackground() {
     } finally {
       clearInterval(tick);
       indexing = false;
+      // 重建期间产生的编辑/云同步改动：重建自身已保存一次，但这里再兜底落盘一次
+      if (indexSaveDirty) scheduleIndexSave(500);
     }
   }, 0);
 }
@@ -474,7 +508,7 @@ function rebuildIndexer(incremental = false) {
   // 向后兼容：notesDir 设为第一个目录
   config.notesDir = dirs[0];
   const scope = indexScopeFor(dirs);
-  indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope });
+  indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope, indexPath: INDEX_PATH });
   console.log(`[Cognote] 索引范围: ${indexer.scope.length} 个目录${indexer.prefixActive ? '（key 带目录前缀）' : ''}`);
   // v1.1: 尝试加载已保存的索引（索引范围不一致时放弃缓存，改为全量重建）
   if (incremental && fs.existsSync(INDEX_PATH)) {
@@ -504,7 +538,7 @@ function rebuildIndexer(incremental = false) {
       }
       console.log('[Cognote] 索引范围已变化，忽略缓存并全量重建索引');
       // load() 已把旧文档读入内存，必须重建 Indexer 丢弃它们，否则旧 key 会残留
-      indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope });
+      indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope, indexPath: INDEX_PATH });
     }
   }
   // 全量扫描（新 Indexer 的 docs 为空，被移除目录的条目自然从索引表中消失）
@@ -519,6 +553,10 @@ function rebuildIndexer(incremental = false) {
 // 异步版索引构建：与 rebuildIndexer 逻辑一致，但遍历/加载/保存都分批让出事件循环，
 // 保证后台建索引期间 HTTP 服务（打开笔记、列表、draw.io）保持流畅。
 async function rebuildIndexerAsync(incremental = false) {
+  // 重建期间暂停防抖保存，避免旧索引的延迟写盘覆盖新结果
+  if (indexSaveTimer) { clearTimeout(indexSaveTimer); indexSaveTimer = null; }
+  indexSaveDirty = false;
+  indexCacheReady = false;
   let dirs = effectiveDirs();
   dirs = dirs.filter((d, i, arr) => !arr.some((o, j) => j !== i && path.resolve(d).startsWith(path.resolve(o) + path.sep)));
   if (!dirs.length) {
@@ -528,16 +566,20 @@ async function rebuildIndexerAsync(incremental = false) {
   }
   config.notesDir = dirs[0];
   const scope = indexScopeFor(dirs);
-  indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope });
+  indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope, indexPath: INDEX_PATH });
+  search = new SearchEngine(indexer);
   console.log(`[Cognote] 索引范围: ${indexer.scope.length} 个目录${indexer.prefixActive ? '（key 带目录前缀）' : ''}`);
   if (incremental && fs.existsSync(INDEX_PATH)) {
     const loadResult = await indexer.loadAsync(INDEX_PATH);
     if (loadResult.ok && scopeEquals(loadResult.scope || [indexer.notesDir], indexer.scope)) {
-      console.log(`[Cognote] 已加载缓存索引: ${loadResult.docs} 篇笔记, ${loadResult.tokens} 个词元`);
+      console.log(`[Cognote] 已加载缓存索引: ${loadResult.docs} 篇笔记, ${loadResult.tokens} 个词元${loadResult.legacy ? '（旧格式，将迁移）' : ''}`);
+      indexCacheReady = true;
+      search = new SearchEngine(indexer);
       const info = await indexer.incrementalScanAsync();
       search = new SearchEngine(indexer);
       initReview();
-      await indexer.saveAsync(INDEX_PATH);
+      // 没有变更且已是 v3 分片缓存时跳过整库重写，进一步缩短启动时间
+      if (loadResult.legacy || info.added || info.updated || info.removed) await indexer.saveAsync(INDEX_PATH);
       return info;
     }
     if (loadResult.ok) {
@@ -546,19 +588,23 @@ async function rebuildIndexerAsync(incremental = false) {
       const removeOnly = indexer.scope.every((s) => oldScope.some((d) => path.resolve(d) === path.resolve(s)));
       if ((addOnly || removeOnly) && indexer.rekeyForScope(oldScope)) {
         console.log('[Cognote] 索引范围已扩展，已迁移缓存索引的前缀（无需全量重读）');
+        indexCacheReady = true;
+        search = new SearchEngine(indexer);
         const info = await indexer.incrementalScanAsync();
         search = new SearchEngine(indexer);
         initReview();
-        await indexer.saveAsync(INDEX_PATH);
+        if (loadResult.legacy || info.added || info.updated || info.removed) await indexer.saveAsync(INDEX_PATH);
         return info;
       }
       console.log('[Cognote] 索引范围已变化，忽略缓存并全量重建索引');
-      indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope });
+      indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope, indexPath: INDEX_PATH });
+      search = new SearchEngine(indexer);
     }
   }
   const info = await indexer.scanAsync();
   search = new SearchEngine(indexer);
   initReview();
+  indexCacheReady = true;
   try { await indexer.saveAsync(INDEX_PATH); } catch {}
   return info;
 }
@@ -1073,6 +1119,7 @@ async function handleApi(pathname, req, res, url) {
     return sendJson(res, 200, {
       ok: true,
       indexing,
+      cacheReady: indexCacheReady,
       progress: indexer && indexer.progress ? indexer.progress : null,
       docs: indexer ? indexer.docs.size : 0,
       tokens: indexer ? indexer.index.size : 0,
@@ -1159,6 +1206,7 @@ if (pathname === '/api/note' && (req.method === 'PUT' || req.method === 'POST'))
     const noteDir = resolveNoteDir(body.dir);
     await notesApi.writeNote(noteDir, body.rel, body.content);
     indexer.add(path.join(noteDir, notesApi.fromPosix(body.rel)));
+    scheduleIndexSave();
     touchCloud(noteDir);
     return sendJson(res, 200, { ok: true, relPath: notesApi.toPosix(body.rel) });
   }
@@ -1220,7 +1268,7 @@ if (pathname === '/api/note' && (req.method === 'PUT' || req.method === 'POST'))
     } else {
       indexer.rename(indexer.keyFor(noteDir, body.from), path.join(noteDir, notesApi.fromPosix(body.to)));
     }
-    try { indexer.save(INDEX_PATH); } catch {}
+    scheduleIndexSave();
     touchCloud(noteDir);
     return sendJson(res, 200, { ok: true, ...r });
   }
@@ -1238,7 +1286,7 @@ if (pathname === '/api/note' && (req.method === 'PUT' || req.method === 'POST'))
     if (hadSub) {
       for (const r of oldSubRels) indexer.remove(path.join(noteDir, notesApi.fromPosix(base + '/' + r)));
     }
-    try { indexer.save(INDEX_PATH); } catch {}
+    scheduleIndexSave();
     touchCloud(noteDir);
     return sendJson(res, 200, { ok: true });
   }

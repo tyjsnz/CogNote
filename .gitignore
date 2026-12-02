@@ -18,6 +18,8 @@ sync-server/config.json
 server.log
 server.err.log
 .index.json
+.index.docs-*.json
+.index.postings-*.json
 
 # OS
 .DS_Store

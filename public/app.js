@@ -3816,20 +3816,29 @@
     if (!el || !text) return;
     if (indexWatchTimer) clearTimeout(indexWatchTimer);
     let shownAt = 0;
+    let wasIndexing = false;
     const tick = async () => {
       let st = null;
       try { st = await api('/api/status'); } catch (_) { /* 服务刚就绪，稍后再试 */ }
       if (st && st.indexing) {
+        wasIndexing = true;
         if (el.classList.contains('hidden')) { el.classList.remove('hidden'); shownAt = Date.now(); }
         const p = st.progress;
-        text.textContent = (p && p.total)
-          ? ('正在加载文档索引… ' + p.done + '/' + p.total)
-          : '正在加载文档索引…';
+        let label = '正在建立文档索引';
+        if (p && p.phase === 'load') label = '正在加载搜索索引';
+        else if (p && p.phase === 'docs') label = '正在读取文档清单';
+        else if (p && p.phase === 'diff') label = st.cacheReady ? '已加载缓存，正在校验文件更新' : '正在校验文件更新';
+        const count = p && p.total ? ' ' + p.done + '/' + p.total : '';
+        text.textContent = label + '…' + count;
         indexWatchTimer = setTimeout(tick, 600);
         return;
       }
       el.classList.add('hidden');
-      if (shownAt && Date.now() - shownAt > 3000) toast('文档索引已就绪，可以搜索了');
+      if (wasIndexing) {
+        // 启动时统计/标签可能读到空索引，索引就绪后刷新一次，避免一直显示 0 篇
+        try { await Promise.all([loadTags(), loadStats()]); } catch (_) { /* 忽略 */ }
+        if (shownAt && Date.now() - shownAt > 3000) toast('文档索引已就绪，可以搜索了');
+      }
       indexWatchTimer = null;
     };
     tick();

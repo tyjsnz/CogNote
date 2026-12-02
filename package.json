@@ -1,6 +1,6 @@
 {
   "name": "cognote",
-  "version": "1.1.8",
+  "version": "1.1.9",
   "description": "Cognote — 私有化智能笔记与知识图谱",
   "main": "desktop/main.js",
   "bin": "server.js",
@@ -15,7 +15,8 @@
     "desktop:pack:win": "electron-builder --win",
     "desktop:pack:linux": "electron-builder --linux",
     "test:mobile": "node tests/mobile-pwa.js",
-    "test:desktop": "node tests/desktop-smoke.js"
+    "test:desktop": "node tests/desktop-smoke.js",
+    "test:indexer": "node tests/indexer-cache.js"
   },
   "engines": {
     "node": ">=22.0.0"
