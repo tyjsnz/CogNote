@@ -20,6 +20,14 @@
 - **实测**：约 2492 篇 / 43.5 万词元，v3 缓存就绪约 2.3 秒，主线程最大停顿约
   100ms；旧格式缓存首次启动约 4.6 秒完成迁移
 
+### v1.1.9 发行
+
+- 重建 4 平台便携包 + 同步服务端包 + AppUpdate 包，更新 `SHA256SUMS.txt` 与
+  `latest.json`
+- 重建 Windows 安装包（NSIS + zip）、macOS arm64 / x64 安装包（dmg + zip），
+  同步桌面更新源 `downloads/desktop/latest.yml` / `latest-mac.yml`
+- 官网下载卡片更新到 v1.1.9；PWA 实例已升级并完成旧索引缓存迁移
+
 ### v1.1.8：桌面版内置 PDF 导出
 
 - **修复打包后「导出 PDF」被弹窗拦截**：旧实现用 `window.open()` 打开新窗口再
