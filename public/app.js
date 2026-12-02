@@ -984,7 +984,6 @@
         '.toolbar button { font: 14px/1.6 "Microsoft YaHei",sans-serif; padding: 6px 14px; border: 1px solid #ccc; border-radius: 6px; background: #fff; cursor: pointer; }',
         '.toolbar button:hover { background: #f0f0f0 }',
         '.page { max-width: 840px; margin: 0 auto; padding: 48px 32px 64px; }',
-        '.note-title { font-size: 26px; font-weight: 700; line-height: 1.4; margin: 0 0 6px; }',
         '.note-path { color: #8a9199; font-size: 13px; margin-bottom: 22px; }',
         'h1,h2,h3,h4,h5,h6 { line-height: 1.4; margin: 1.4em 0 0.6em; font-weight: 600; }',
         'h1 { font-size: 22px } h2 { font-size: 19px; border-bottom: 1px solid #ececec; padding-bottom: 6px }',
@@ -1031,7 +1030,7 @@
         '<title>' + esc(title) + '</title><style>' + printCss + '</style></head><body>' +
         (printWin ? '<div class="toolbar"><button onclick="window.focus();window.print();">⬇ 导出 PDF</button></div>' : '') +
         '<div class="page">' +
-        '<div class="note-title">' + esc(title) + '</div>' +
+        // 正文（Markdown）自身通常已包含标题，不再额外插入 note-title，避免重复
         '<div class="note-path">' + esc(n.rel) + '</div>' +
         holder.innerHTML +
         '</div></body></html>';

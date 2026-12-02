@@ -14,7 +14,16 @@
   代码块均能正常渲染；图片/字体加载完成后再生成 PDF
 - **Web / PWA 保留原方案**：浏览器内仍使用打印窗口，并修正了相对图片地址与
   弹窗提示文案
+- 导出页不再额外插入笔记标题（正文已有标题，避免重复）
 - **验证**：Electron 冒烟新增 preload 接口检查；`printToPDF` 实测可生成有效 PDF
+
+### v1.1.8 发行
+
+- 重建 4 平台便携包 + 同步服务端包 + AppUpdate 包，更新 `SHA256SUMS.txt` 与
+  `latest.json`
+- 重建 Windows 安装包（NSIS + zip）、macOS arm64 / x64 安装包（dmg + zip），
+  同步桌面更新源 `downloads/desktop/latest.yml` / `latest-mac.yml`
+- 官网下载卡片更新到 v1.1.8（版本号、文件大小、SHA256 前缀）
 
 ## 2026-12-01
 
