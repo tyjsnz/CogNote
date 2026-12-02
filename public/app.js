@@ -966,12 +966,15 @@
     async 'export-pdf'() {
       const n = window._ctxNode;
       if (!n || n.type !== 'file') return;
-      const win = window.open('', '_blank');
-      if (!win) {
-        toast('浏览器拦截了弹出窗口，请允许弹窗后重试', true);
+      const desktop = window.cognoteDesktop;
+      const isDesktop = !!(desktop && typeof desktop.exportPdf === 'function');
+      // Web/PWA 必须在用户手势内同步开窗，否则会被浏览器弹窗拦截；
+      // 桌面版走 Electron 内置 printToPDF，不需要新窗口。
+      const printWin = isDesktop ? null : window.open('', '_blank');
+      if (!isDesktop && !printWin) {
+        toast('导出需要允许弹窗，请允许本站弹窗后重试', true);
         return;
       }
-      const base = location.href.slice(0, location.href.lastIndexOf('/') + 1);
       const printCss = [
         '@page { margin: 18mm 14mm }',
         '* { box-sizing: border-box }',
@@ -1005,35 +1008,56 @@
         '.math-block { margin: 0.8em 0; overflow-x: auto; }',
         '@media print { body { font-size: 12pt } .toolbar { display: none } .page { max-width: none; padding: 0 } .note-path { display: block } h2 { page-break-after: avoid } pre,blockquote,table,img { page-break-inside: avoid } }'
       ].join('\n');
-      win.document.open();
-      win.document.write(
-        '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">' +
-        '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css">' +
-        '<title>导出 PDF…</title><style>' + printCss + '</style></head><body>' +
-        '<div class="toolbar"><button onclick="window.focus();window.print();">⬇ 导出 PDF</button></div>' +
-        '<div class="page"><div id="pdf-body">加载中…</div></div></body></html>'
-      );
-      win.document.close();
-      let d;
       const nRel = stripDirPrefix(n.rel);
+      let d;
       try {
         d = await api('/api/note?rel=' + encodeURIComponent(nRel.rel) + (nRel.dir ? '&dir=' + encodeURIComponent(nRel.dir) : ''));
       } catch (e) {
-        const b = win.document.getElementById('pdf-body');
-        if (b) b.textContent = '导出失败：' + e.message;
+        if (printWin) { try { printWin.close(); } catch { /* 忽略 */ } }
         toast(e.message, true);
         return;
       }
       const title = (d.meta && d.meta.title) || String(n.rel).split('/').pop().replace(/\.md$/i, '');
-      win.document.title = title;
-      const body = win.document.getElementById('pdf-body');
-      if (!body) { win.close(); return; }
-      body.innerHTML =
+      // 先把相对图片改写为 /api/file 绝对路径，打印窗口里才能正常显示
+      const holder = document.createElement('div');
+      holder.innerHTML = renderMarkdown(stripFrontmatter(d.content));
+      fixNoteImages(holder, nRel.rel, nRel.dir);
+      const baseHref = new URL('.', location.href).href;
+      const docHtml =
+        '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">' +
+        '<base href="' + esc(baseHref) + '">' +
+        '<link rel="stylesheet" href="vendor/katex/katex.min.css">' +
+        '<link rel="stylesheet" href="vendor/highlightjs/highlight.js/styles/github.min.css">' +
+        '<title>' + esc(title) + '</title><style>' + printCss + '</style></head><body>' +
+        (printWin ? '<div class="toolbar"><button onclick="window.focus();window.print();">⬇ 导出 PDF</button></div>' : '') +
+        '<div class="page">' +
         '<div class="note-title">' + esc(title) + '</div>' +
         '<div class="note-path">' + esc(n.rel) + '</div>' +
-        renderMarkdown(stripFrontmatter(d.content));
-      fixNoteImages(body, nRel.rel, nRel.dir);
-      try { win.print(); } catch (e) { /* 部分浏览器需手动点击导出按钮 */ }
+        holder.innerHTML +
+        '</div></body></html>';
+
+      // 桌面版：主进程 printToPDF + 系统保存对话框，完全绕开弹窗与打印对话框
+      if (isDesktop) {
+        const bt = busyToast('正在生成 PDF…');
+        try {
+          const r = await desktop.exportPdf({ html: docHtml, title, baseUrl: baseHref });
+          if (r && r.ok) bt.finish('已导出 PDF：' + r.path);
+          else if (r && r.canceled) bt.finish('已取消导出');
+          else bt.finish('导出失败：' + ((r && r.error) || '未知错误'), true);
+        } catch (e) {
+          bt.finish('导出失败：' + (e && e.message ? e.message : e), true);
+        }
+        return;
+      }
+
+      // Web / PWA：保留浏览器打印方案
+      if (!printWin) return;
+      printWin.document.open();
+      printWin.document.write(docHtml);
+      printWin.document.close();
+      const doPrint = () => { try { printWin.focus(); printWin.print(); } catch (e) { /* 需手动点击导出按钮 */ } };
+      if (printWin.document.readyState === 'complete') setTimeout(doPrint, 250);
+      else printWin.addEventListener('load', () => setTimeout(doPrint, 250));
     },
     async rename() {
       const n = window._ctxNode;

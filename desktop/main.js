@@ -1,8 +1,9 @@
 // Cognote 桌面版（Electron 主进程）
 // 职责：启动内置 Node 服务 → 原生窗口加载本地页面 → 原生菜单/单实例/窗口状态记忆
 // 现有 Web 端功能（笔记/搜索/双链/AI/同步/分享）完全复用，无需改动前端
-const { app, BrowserWindow, Menu, shell, dialog } = require('electron');
+const { app, BrowserWindow, Menu, shell, dialog, ipcMain } = require('electron');
 const { autoUpdater } = require('electron-updater');
+const { exportNotePdf } = require('./pdf-export');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -277,6 +278,7 @@ function createWindow() {
     title: 'Cognote',
     backgroundColor: '#f6f8fa',
     webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       spellcheck: false,
@@ -303,6 +305,25 @@ function createWindow() {
 
   return mainWindow;
 }
+
+// ---------- 内置 PDF 导出（IPC） ----------
+// 前端通过 preload 暴露的 cognoteDesktop.exportPdf 调用；主进程用隐藏窗口 printToPDF
+// 生成文件，再弹系统保存对话框。只接受主窗口发来的请求。
+ipcMain.handle('cognote:export-pdf', async (event, payload) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    return { ok: false, error: '无效的导出请求' };
+  }
+  try {
+    return await exportNotePdf({
+      html: payload && payload.html,
+      title: payload && payload.title,
+      baseUrl: serverUrl,
+      parentWindow: mainWindow,
+    });
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
+});
 
 // ---------- 生命周期 ----------
 const gotLock = app.requestSingleInstanceLock();
@@ -331,7 +352,10 @@ if (!gotLock) {
       if (SMOKE) {
         const title = await win.webContents.executeJavaScript('document.title').catch(() => '');
         const hasApp = await win.webContents.executeJavaScript('!!document.querySelector("#topbar")').catch(() => false);
-        console.log('SMOKE_RESULT ' + JSON.stringify({ url, title, hasApp }));
+        const hasPdfApi = await win.webContents.executeJavaScript(
+          '!!(window.cognoteDesktop && typeof window.cognoteDesktop.exportPdf === "function")'
+        ).catch(() => false);
+        console.log('SMOKE_RESULT ' + JSON.stringify({ url, title, hasApp, hasPdfApi }));
         setTimeout(() => app.quit(), 300);
       }
     } catch (e) {
