@@ -63,6 +63,7 @@
           <button type="button" class="theme-opt" data-theme-opt="typora"><span class="sw-preview sw-typora"></span>Typora<span class="tick">✓</span></button>
         </div>
       </div>
+      <button id="btn-lock" class="btn-icon hidden" title="锁定 (Ctrl/Cmd+L)">🔒</button>
       <a id="btn-settings" class="btn-link" title="设置" href="#">⚙️</a>
     </div>
   </header>
@@ -303,11 +304,17 @@
         <input id="cfg-cloud-encrypt" type="checkbox">
         <span class="check-row-title">🔒 云端内容端到端加密（E2EE）</span>
         <span class="check-row-hint">
-          开启后笔记内容以密文上传，云端服务器只能看到文件名和目录结构，无法阅读正文；本地始终为明文，搜索/索引不受影响。<br>
-          所有设备必须输入同一个加密口令才能同步；已有的分享需删除后重新创建才会包含加密内容。
+          开启后笔记内容以密文上传，云端服务器只能看到文件名和目录结构，无法阅读正文。所有设备必须使用同一加密口令。
         </span>
       </label>
-      <label>加密口令
+      <label class="check-row">
+        <input id="cfg-cloud-local-encrypt" type="checkbox">
+        <span class="check-row-title">🔐 本地加密存储云同步目录</span>
+        <span class="check-row-hint">
+          仅对「云端同步目录」的本地落盘文件加密（磁盘上为密文）；普通本地笔记目录不受影响。应用内读写/搜索/索引会透明解密。可与云端 E2EE 独立开启，复用同一加密口令。
+        </span>
+      </label>
+      <label>加密口令（云端E2EE / 本地加密共用）
         <input id="cfg-cloud-passphrase" type="password" placeholder="留空表示不修改已保存的加密口令">
       </label>
       <div class="cloud-actions">
@@ -345,8 +352,19 @@
           <button id="btn-refresh-models" type="button" title="刷新模型列表" style="padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:var(--panel);cursor:pointer;font-size:13px;">🔄</button>
         </div>
       </label>
+      <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;">
+      <label class="check-row">
+        <input id="cfg-auth-enabled" type="checkbox">
+        <span class="check-row-title">🔒 启用访问口令（锁定/登录保护）</span>
+        <span class="check-row-hint">
+          启用后打开应用需输入口令；顶部栏可手动锁定。桌面版和 Web/PWA 共用同一套口令。口令保存在本机/服务器配置中，不会显示在页面里。
+        </span>
+      </label>
+      <label>访问口令
+        <input id="cfg-auth-password" type="password" autocomplete="new-password" placeholder="留空表示不修改已保存的口令">
+      </label>
       <p class="hint">当前版本 <b id="cfg-version">v—</b> · <button type="button" id="btn-check-update" class="link-btn">检查更新</button> <span id="upd-hint" class="muted"></span></p>
-      <p class="hint">配置保存后自动重新扫描索引。API Key 不修改可留空。</p>
+      <p class="hint">配置保存后自动重新扫描索引。API Key / 口令不修改可留空。</p>
       <div class="modal-foot">
         <button id="btn-logout" class="link-btn hidden" title="退出登录">退出登录</button>
         <button id="btn-settings-cancel" class="link-btn">关闭</button>

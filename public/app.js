@@ -113,6 +113,7 @@
     clearTimeout(el._t);
     el._t = setTimeout(() => (el.className = 'toast hidden'), 3000);
   }
+  window.toast = toast;
 
   // 常驻进行中提示（不自动消失），返回 finish(完成消息, 是否出错) 收尾
   function busyToast(msg) {
@@ -268,6 +269,8 @@
     state.config = await api('/api/config');
     const logoutBtn = $('#btn-logout');
     if (logoutBtn) logoutBtn.classList.toggle('hidden', !state.config.auth?.enabled);
+    const lockBtn = $('#btn-lock');
+    if (lockBtn) lockBtn.classList.toggle('hidden', !state.config.auth?.enabled);
     const badge = $('#ai-badge');
     const provider = (state.config.ai?.provider || 'deepseek').toUpperCase();
     if (state.config.aiConfigured) {
@@ -3230,9 +3233,21 @@
     $('#cfg-cloud-dir').value = cloud.dir || '';
     $('#cfg-cloud-interval').value = cloud.intervalSec || 60;
     $('#cfg-cloud-encrypt').checked = !!cloud.encrypt;
+    const localEnc = $('#cfg-cloud-local-encrypt');
+    if (localEnc) localEnc.checked = !!cloud.localEncrypt;
     $('#cfg-cloud-passphrase').value = '';
     $('#cfg-cloud-passphrase').placeholder = cloud.passphraseSet ? '已保存（留空表示不修改）' : '输入加密口令';
     renderCloudSettingsStatus(state.cloudStatus || cloud);
+
+    // 访问口令 / 锁定
+    const auth = state.config.auth || {};
+    const authEnabledEl = $('#cfg-auth-enabled');
+    if (authEnabledEl) authEnabledEl.checked = !!auth.enabled;
+    const authPwd = $('#cfg-auth-password');
+    if (authPwd) {
+      authPwd.value = '';
+      authPwd.placeholder = auth.passwordSet ? '已保存（留空表示不修改）' : '设置访问口令';
+    }
     const provider = state.config.ai?.provider || 'deepseek';
     $('#cfg-ai-provider').value = provider;
     $('#cfg-apikey').value = '';
@@ -3273,8 +3288,17 @@
       multiDirIndex: $('#cfg-multi-dir-index').checked,
       index: { ignoreDirs },
       ai: aiConfig,
+      auth: { enabled: authEnabled, password: authPassword },
     };
     if (!aiConfig.apiKey) delete body.ai.apiKey;
+    if (!authPassword.trim()) delete body.auth.password;
+
+    // 访问口令 / 锁定
+    const authEnabled = !!$('#cfg-auth-enabled')?.checked;
+    const authPassword = $('#cfg-auth-password')?.value || '';
+    if (authEnabled && !authPassword.trim() && !state.config?.auth?.passwordSet) {
+      return toast('启用访问口令前请先设置口令', true);
+    }
 
     // 云端同步配置（地址 / Token / 目录 / 开关）—— 先本地校验，避免保存一半才报错
     const cloudEnabled = $('#cfg-cloud-enabled').checked;
@@ -3283,6 +3307,7 @@
     const cloudDir = $('#cfg-cloud-dir').value.trim();
     const cloudInterval = Number($('#cfg-cloud-interval').value) || 60;
     const cloudEncrypt = $('#cfg-cloud-encrypt').checked;
+    const cloudLocalEncrypt = !!$('#cfg-cloud-local-encrypt')?.checked;
     const cloudPassphrase = $('#cfg-cloud-passphrase').value;
     if (cloudEnabled && !cloudUrl) {
       return toast('启用云端同步前请填写服务器地址', true);
@@ -3292,6 +3317,9 @@
     }
     if (cloudEncrypt && !cloudPassphrase.trim() && !state.config?.cloud?.passphraseSet) {
       return toast('开启云端加密前请设置加密口令', true);
+    }
+    if (cloudLocalEncrypt && !cloudPassphrase.trim() && !state.config?.cloud?.passphraseSet) {
+      return toast('开启本地加密存储前请设置加密口令（与云端加密共用）', true);
     }
     // 开启加密且已有分享 → 明确提醒（旧分享内容为创建时的明文快照，需重建才纳入加密）
     if (cloudEncrypt && !state.config?.cloud?.encrypt) {
@@ -3315,7 +3343,7 @@
         body: JSON.stringify(body),
       });
       if (cloudEnabled || state.config?.cloud?.enabled) {
-        await api('/api/cloud/config', {
+        const r = await api('/api/cloud/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -3325,9 +3353,13 @@
             dir: cloudDir,
             intervalSec: cloudInterval,
             encrypt: cloudEncrypt,
+            localEncrypt: cloudLocalEncrypt,
             passphrase: cloudPassphrase, // 留空 = 不修改已保存的口令
           }),
         });
+        if (r && typeof r.migrated === 'number' && r.migrated > 0) {
+          toast(`本地云同步目录已转换 ${r.migrated} 个文件的加密状态`);
+        }
       }
     } catch (e) {
       bt.finish('❌ 设置保存失败：' + e.message, true);
@@ -3686,16 +3718,40 @@
     });
     $('#btn-settings-ok').addEventListener('click', saveSettings);
     $('#btn-settings-cancel').addEventListener('click', () => $('#dialog-settings').classList.add('hidden'));
+    async function doLogout(locked) {
+      await api('/api/logout', { method: 'POST' }).catch(() => {});
+      if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+        navigator.serviceWorker.controller.postMessage({ type: 'clear-caches' });
+      }
+      location.replace(locked ? '/login.html?locked=1' : '/login.html');
+    }
+
     const logoutBtn = $('#btn-logout');
     if (logoutBtn) {
-      logoutBtn.addEventListener('click', async () => {
-        await api('/api/logout', { method: 'POST' }).catch(() => {});
-        if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
-          navigator.serviceWorker.controller.postMessage({ type: 'clear-caches' });
+      logoutBtn.addEventListener('click', () => doLogout(false));
+    }
+    const lockBtn = $('#btn-lock');
+    if (lockBtn) {
+      lockBtn.addEventListener('click', async () => {
+        if (!state.config?.auth?.enabled) {
+          toast('请先在设置中启用访问口令后再使用锁定', true);
+          openSettings();
+          return;
         }
-        location.replace('/login.html');
+        await doLogout(true);
       });
     }
+    window.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && String(e.key).toLowerCase() === 'l') {
+        // 不拦截浏览器地址栏默认行为？桌面版没有地址栏；Web 里 Ctrl+L 是地址栏，Cmd+L 也是。
+        // 仅在桌面壳或已启用 auth 时谨慎处理：桌面壳用菜单快捷键；网页保留浏览器行为。
+        if (window.cognoteDesktop && window.cognoteDesktop.isDesktop) {
+          e.preventDefault();
+          if (state.config?.auth?.enabled) doLogout(true);
+          else { toast('请先在设置中启用访问口令后再使用锁定', true); openSettings(); }
+        }
+      }
+    });
 
     // 自动更新
     $('#btn-update').addEventListener('click', openUpdateDialog);

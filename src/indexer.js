@@ -141,6 +141,8 @@ class Indexer {
     this.maxSizeBytes = (opts.maxFileSizeKb || 2048) * 1024;
     // 索引缓存文件（index.json / index.docs-*.json / index.postings-*.json）不能反过来被扫描
     this.indexPath = opts.indexPath ? path.resolve(opts.indexPath) : '';
+    // 可选：读取文件后解码（用于云端目录本地加密透明解密）
+    this.decodeFile = typeof opts.decodeFile === 'function' ? opts.decodeFile : ((abs, buf) => buf);
     this.docs = new Map();   // key -> doc
     this.index = new Map();  // token  -> Map(key -> {t,g,h,b})
     this.errors = [];
@@ -332,7 +334,9 @@ class Indexer {
     if (isPlaceholder) return this._parseWith(absPath, st, null);
     let content;
     try {
-      content = fs.readFileSync(absPath, 'utf8');
+      let buf = fs.readFileSync(absPath);
+      buf = this.decodeFile(absPath, buf);
+      content = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf);
     } catch (err) {
       this.errors.push(`${relPath}: ${err.message}`);
       return null;
@@ -354,7 +358,9 @@ class Indexer {
     if (isPlaceholder) return this._parseWith(absPath, st, null);
     let content;
     try {
-      content = await fsp.readFile(absPath, 'utf8');
+      let buf = await fsp.readFile(absPath);
+      buf = await this.decodeFile(absPath, buf);
+      content = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf);
     } catch (err) {
       this.errors.push(`${relPath}: ${err.message}`);
       return null;

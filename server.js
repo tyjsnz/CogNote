@@ -40,7 +40,7 @@ const DEFAULT_CONFIG = {
   ai: { provider: 'deepseek', apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', timeoutMs: 120000 },
   index: { maxFileSizeKb: 2048, ignoreDirs: ['.git', 'node_modules', 'img', 'images', '.obsidian', '.trash', '.vscode', '_attachments', '.cognote-sync'] },
   // 云端同步：dir 留空时自动使用 <EXE_DIR>/云端同步
-  cloud: { enabled: false, url: '', token: '', dir: '', intervalSec: 60 },
+  cloud: { enabled: false, url: '', token: '', dir: '', intervalSec: 60, encrypt: false, passphrase: '', localEncrypt: false },
   // 自动更新：url 留空使用官网默认更新源（downloads/latest.json）
   update: { url: '' },
   // 访问鉴权：对外部署（PWA / 公网实例）时开启，桌面本地使用保持关闭
@@ -253,6 +253,61 @@ function cloudEnabled() {
   return !!(config.cloud && config.cloud.enabled);
 }
 
+function cloudPassphrase() {
+  return String((config.cloud && config.cloud.passphrase) || '');
+}
+
+function cloudPassKey() {
+  const pass = cloudPassphrase();
+  if (!pass) return null;
+  if (!cloudPassKey._cache || cloudPassKey._cache.pass !== pass) {
+    cloudPassKey._cache = { pass, key: e2ee.deriveKey(pass) };
+  }
+  return cloudPassKey._cache.key;
+}
+
+function localEncryptEnabled() {
+  return !!(config.cloud && config.cloud.localEncrypt && cloudPassphrase());
+}
+
+function localEncKey() {
+  return localEncryptEnabled() ? cloudPassKey() : null;
+}
+
+// 仅对云端同步目录做本地加密：普通本地笔记目录不受影响
+function shouldEncryptLocal(absPath) {
+  return !!absPath && isCloudPath(absPath) && localEncryptEnabled();
+}
+
+function cloudRelFromAbs(absPath) {
+  return notesApi.toPosix(path.relative(cloudDirPath(), absPath)) || path.basename(absPath);
+}
+
+function decodeLocalBuf(absPath, buf) {
+  if (!isCloudPath(absPath) || !e2ee.isEncrypted(buf)) return buf;
+  const key = cloudPassKey();
+  if (!key) throw new Error('该云同步文件为本地加密数据，请在设置中填写加密口令');
+  return e2ee.decrypt(key, buf, cloudRelFromAbs(absPath));
+}
+
+async function readLocalPlain(absPath) {
+  const buf = await fsp.readFile(absPath);
+  return decodeLocalBuf(absPath, buf);
+}
+
+async function writeLocalPlain(absPath, plain, mtimeMs) {
+  await fsp.mkdir(path.dirname(absPath), { recursive: true });
+  let out = Buffer.isBuffer(plain) ? plain : Buffer.from(String(plain), 'utf8');
+  if (shouldEncryptLocal(absPath)) {
+    out = e2ee.encrypt(localEncKey(), out, cloudRelFromAbs(absPath));
+  }
+  await fsp.writeFile(absPath, out);
+  if (mtimeMs) {
+    try { await fsp.utimes(absPath, new Date(mtimeMs), new Date(mtimeMs)); } catch {}
+  }
+  return out;
+}
+
 // 运行时生效的笔记目录：用户配置的目录 + 云端目录（云端目录始终参与索引）
 function effectiveDirs() {
   let dirs = (config.notesDirs || []).filter((d) => d && fs.existsSync(d));
@@ -376,18 +431,6 @@ const cloudSync = new CloudSync({
   },
 });
 
-function cloudPublicConfig() {
-  const c = config.cloud || {};
-  return {
-    enabled: !!c.enabled,
-    url: c.url || '',
-    dir: cloudDirPath(),
-    intervalSec: Number(c.intervalSec) || 60,
-    tokenSet: !!c.token,
-    encrypt: !!c.encrypt,          // 是否开启端到端加密（口令本身不下发前端）
-    passphraseSet: !!c.passphrase,
-  };
-}
 
 
 // 本次实际参与索引的根目录：关闭「多目录索引」时只取第一个（云端目录始终包含）
@@ -419,6 +462,21 @@ function initReview() {
 // 启动只做「轻量初始化」：解析目录 + 建空索引实例，保证 HTTP 服务能立刻监听。
 // 真正的索引加载/扫描/保存（大库或慢盘上可能几十秒）放到监听之后的后台执行，
 // 避免桌面端 30 秒启动超时（Windows 冷启动 + 杀毒扫描 / NAS 目录时尤其明显）。
+function indexerDecodeFile(absPath, buf) {
+  try { return decodeLocalBuf(absPath, buf); }
+  catch (e) { throw e; }
+}
+
+function makeIndexer(dirs, scope) {
+  return new Indexer(dirs[0], {
+    ...config.index,
+    ignoreDirs: config.index.ignoreDirs,
+    scope,
+    indexPath: INDEX_PATH,
+    decodeFile: indexerDecodeFile,
+  });
+}
+
 function prepareIndexerLight() {
   let dirs = effectiveDirs();
   dirs = dirs.filter((d, i, arr) => !arr.some((o, j) => j !== i && path.resolve(d).startsWith(path.resolve(o) + path.sep)));
@@ -429,7 +487,7 @@ function prepareIndexerLight() {
   }
   config.notesDir = dirs[0];
   const scope = indexScopeFor(dirs);
-  indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope, indexPath: INDEX_PATH });
+  indexer = makeIndexer(dirs, scope);
   search = new SearchEngine(indexer);
   initReview();
   console.log(`[Cognote] 索引范围: ${indexer.scope.length} 个目录${indexer.prefixActive ? '（key 带目录前缀）' : ''}`);
@@ -508,7 +566,7 @@ function rebuildIndexer(incremental = false) {
   // 向后兼容：notesDir 设为第一个目录
   config.notesDir = dirs[0];
   const scope = indexScopeFor(dirs);
-  indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope, indexPath: INDEX_PATH });
+  indexer = makeIndexer(dirs, scope);
   console.log(`[Cognote] 索引范围: ${indexer.scope.length} 个目录${indexer.prefixActive ? '（key 带目录前缀）' : ''}`);
   // v1.1: 尝试加载已保存的索引（索引范围不一致时放弃缓存，改为全量重建）
   if (incremental && fs.existsSync(INDEX_PATH)) {
@@ -538,7 +596,7 @@ function rebuildIndexer(incremental = false) {
       }
       console.log('[Cognote] 索引范围已变化，忽略缓存并全量重建索引');
       // load() 已把旧文档读入内存，必须重建 Indexer 丢弃它们，否则旧 key 会残留
-      indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope, indexPath: INDEX_PATH });
+      indexer = makeIndexer(dirs, scope);
     }
   }
   // 全量扫描（新 Indexer 的 docs 为空，被移除目录的条目自然从索引表中消失）
@@ -566,7 +624,7 @@ async function rebuildIndexerAsync(incremental = false) {
   }
   config.notesDir = dirs[0];
   const scope = indexScopeFor(dirs);
-  indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope, indexPath: INDEX_PATH });
+  indexer = makeIndexer(dirs, scope);
   search = new SearchEngine(indexer);
   console.log(`[Cognote] 索引范围: ${indexer.scope.length} 个目录${indexer.prefixActive ? '（key 带目录前缀）' : ''}`);
   if (incremental && fs.existsSync(INDEX_PATH)) {
@@ -597,7 +655,7 @@ async function rebuildIndexerAsync(incremental = false) {
         return info;
       }
       console.log('[Cognote] 索引范围已变化，忽略缓存并全量重建索引');
-      indexer = new Indexer(dirs[0], { ...config.index, ignoreDirs: config.index.ignoreDirs, scope, indexPath: INDEX_PATH });
+      indexer = makeIndexer(dirs, scope);
       search = new SearchEngine(indexer);
     }
   }
@@ -616,6 +674,7 @@ function saveConfig(next) {
   if (next.ai) config.ai = { ...(loadConfig().ai || config.ai), ...(next.ai || {}) };
   if (next.index) config.index = { ...(loadConfig().index || config.index), ...(next.index || {}) };
   if (next.cloud) config.cloud = { ...(loadConfig().cloud || config.cloud), ...(next.cloud || {}) };
+  if (next.auth) config.auth = { ...(loadConfig().auth || config.auth), ...(next.auth || {}) };
   // _attachments 始终过滤
   if (config.index?.ignoreDirs && !config.index.ignoreDirs.includes('_attachments')) {
     config.index.ignoreDirs.push('_attachments');
@@ -632,6 +691,22 @@ function resolveNoteDir(dir) {
   return dir && fs.existsSync(dir) ? dir : config.notesDir;
 }
 
+function cloudPublicConfig() {
+  const c = config.cloud || {};
+  const st = cloudSync.status();
+  return {
+    enabled: !!c.enabled,
+    url: c.url || '',
+    tokenSet: !!c.token,
+    dir: cloudDirPath(),
+    intervalSec: c.intervalSec || 60,
+    encrypt: !!c.encrypt,
+    passphraseSet: !!(c.passphrase && String(c.passphrase).trim()),
+    localEncrypt: !!c.localEncrypt,
+    ...st,
+  };
+}
+
 function publicConfig() {
   const c = JSON.parse(JSON.stringify(config));
   if (c.deepseek) delete c.deepseek.apiKey;
@@ -644,10 +719,10 @@ function publicConfig() {
   }
   // 确保 reviewDirs 存在
   if (!c.reviewDirs) c.reviewDirs = [];
-  // 云端同步：不返回 token，只返回是否已设置
+  // 云端同步：不返回 token/口令，只返回是否已设置
   delete c.cloud;
-  // 鉴权：只返回是否启用，不泄露口令/密钥
-  c.auth = { enabled: authEnabled() };
+  // 鉴权：只返回是否启用/是否已设置口令，不泄露口令/密钥
+  c.auth = { enabled: authEnabled(), passwordSet: !!(config.auth && String(config.auth.password || '')) };
   return { ...c, aiConfigured: ai.isConfigured(), cloud: cloudPublicConfig(), version: APP_VERSION };
 }
 
@@ -797,6 +872,81 @@ function touchCloud(...paths) {
   }
 }
 
+async function migrateCloudLocalEncryption(dir, { decryptKey = null, encryptKey = null }) {
+  if (!dir || !fs.existsSync(dir)) return 0;
+  const stack = [dir];
+  let changed = 0;
+  while (stack.length) {
+    const cur = stack.pop();
+    let entries = [];
+    try { entries = await fsp.readdir(cur, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      if (e.name === SYNC_STATE_DIR) continue;
+      const abs = path.join(cur, e.name);
+      if (e.isDirectory()) { stack.push(abs); continue; }
+      if (!e.isFile()) continue;
+      // 与云同步支持的文件类型保持一致（避免漏迁移）
+      if (!/\.(md|pdf|txt|drawio|draw\.io|png|jpe?g|gif|webp|svg|docx?|xlsx?|pptx?|zip|js|jsx|ts|tsx|mjs|cjs|py|c|cpp|h|hpp|java|go|rs|sh|bash|json|yaml|yml|toml|xml|html|htm|css|scss|less|sql|csv|log|vue|svelte|rb|php|swift|kt|scala|lua|r|ini|cfg|conf|properties)$/i.test(e.name)) continue;
+      let buf;
+      try { buf = await fsp.readFile(abs); } catch { continue; }
+      const rel = cloudRelFromAbs(abs);
+      const wasEncrypted = e2ee.isEncrypted(buf);
+      let plain = buf;
+      if (wasEncrypted) {
+        if (!decryptKey) throw new Error('检测到本地加密文件，但缺少原加密口令，无法转换');
+        plain = e2ee.decrypt(decryptKey, buf, rel);
+      }
+      if (encryptKey) {
+        if (wasEncrypted && decryptKey === encryptKey) continue; // 同口令且已加密
+        const out = e2ee.encrypt(encryptKey, plain, rel);
+        await fsp.writeFile(abs, out);
+        changed++;
+      } else {
+        if (!wasEncrypted) continue;
+        await fsp.writeFile(abs, plain);
+        changed++;
+      }
+    }
+  }
+  return changed;
+}
+
+async function readNotePlain(noteDir, relPath) {
+  const abs = notesApi.safeResolve(noteDir, relPath);
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 15000);
+  const isNetErr = (e) => ['ETIMEDOUT', 'EIO', 'ENETDOWN', 'ENETUNREACH', 'EHOSTUNREACH'].includes(e.code);
+  try {
+    let content;
+    const readOnce = async () => {
+      const buf = await fsp.readFile(abs, { signal: ac.signal });
+      return decodeLocalBuf(abs, buf).toString('utf8');
+    };
+    try {
+      content = await readOnce();
+    } catch (e) {
+      if (isNetErr(e)) {
+        await new Promise((r) => setTimeout(r, 500));
+        content = await readOnce();
+      } else throw e;
+    }
+    const st = await fsp.stat(abs);
+    return { relPath: notesApi.toPosix(relPath), content, size: st.size, mtimeMs: st.mtimeMs };
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('文件读取超时，请检查 NAS/云盘是否已挂载');
+    if (isNetErr(e)) throw new Error('文件内容未下载到本地（云同步未就绪），请打开飞牛同步或检查 NAS 连接后重试');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function writeNotePlain(noteDir, relPath, content) {
+  const abs = notesApi.safeResolve(noteDir, relPath);
+  await writeLocalPlain(abs, content);
+  return { relPath: notesApi.toPosix(relPath) };
+}
+
 function ensureDoc(rel) {
   const doc = indexer.get(toIndexKey(rel));
   if (!doc) {
@@ -848,7 +998,8 @@ async function handleApi(pathname, req, res, url) {
   }
 
   if (pathname === '/api/cloud/status' && req.method === 'GET') {
-    return sendJson(res, 200, { ok: true, ...cloudSync.status() });
+    const status = cloudPublicConfig();
+    return sendJson(res, 200, { ok: true, status, ...status });
   }
 
   // 保存云端同步配置（enabled/url/token/dir/intervalSec）；test=true 时仅测试连接不保存
@@ -864,9 +1015,12 @@ async function handleApi(pathname, req, res, url) {
     if (body.intervalSec != null) next.intervalSec = Math.max(15, parseInt(body.intervalSec, 10) || 60);
     // 端到端加密：encrypt 开关 + 加密口令（留空表示不修改已保存的口令）
     if (typeof body.encrypt === 'boolean') next.encrypt = body.encrypt;
+    if (typeof body.localEncrypt === 'boolean') next.localEncrypt = body.localEncrypt;
     if (typeof body.passphrase === 'string' && body.passphrase.trim()) next.passphrase = body.passphrase.trim();
+    if (body.clearPassphrase === true) next.passphrase = '';
     if (next.encrypt && !next.passphrase) throw new Error('开启云端加密前请先设置加密口令');
-    // 注意：切换加密/口令不重置同步状态——state 记录的是「已知的服务端版本 hash」，
+    if (next.localEncrypt && !next.passphrase) throw new Error('开启本地加密前请先设置加密口令（复用云端加密口令）');
+    // 注意：切换云端加密/口令不重置同步状态——state 记录的是「已知的服务端版本 hash」，
     // 保持它可让下一轮按「本地变更 → 上传」覆盖为新密文/明文，避免触发下载旧密文解密失败
 
     const probeCfg = { enabled: true, url: next.url, token: next.token };
@@ -904,6 +1058,24 @@ async function handleApi(pathname, req, res, url) {
       }
     }
 
+    const prevLocalEncrypt = !!(prev.localEncrypt && String(prev.passphrase || ''));
+    const nextLocalEncrypt = !!(next.localEncrypt && String(next.passphrase || ''));
+    const localEncryptChanged = prevLocalEncrypt !== nextLocalEncrypt || (nextLocalEncrypt && String(prev.passphrase || '') !== String(next.passphrase || ''));
+    let migrated = 0;
+    if (localEncryptChanged) {
+      // 暂停同步，避免迁移过程中上传半加密/半明文状态
+      cloudSync.stopTimer();
+      await cloudSync.waitIdle(15000);
+      const dir = cloudDirPath(next);
+      const oldKey = String(prev.passphrase || '') ? e2ee.deriveKey(String(prev.passphrase)) : null;
+      const newKey = String(next.passphrase || '') ? e2ee.deriveKey(String(next.passphrase)) : null;
+      if (nextLocalEncrypt && !newKey) throw new Error('开启本地加密需要加密口令');
+      migrated = await migrateCloudLocalEncryption(dir, {
+        decryptKey: prevLocalEncrypt ? oldKey : null,
+        encryptKey: nextLocalEncrypt ? newKey : null,
+      });
+    }
+
     config.cloud = next;
     saveConfig({ cloud: next });
     // 启用后自动创建目录并重建索引，加入云端目录
@@ -913,7 +1085,7 @@ async function handleApi(pathname, req, res, url) {
     await rebuildIndexerAsync();
     cloudSync.startTimer();
     if (next.enabled && next.url && next.token) cloudSync.scheduleSoon(500);
-    return sendJson(res, 200, { ok: true, ping, cloud: cloudPublicConfig() });
+    return sendJson(res, 200, { ok: true, ping, migrated, cloud: cloudPublicConfig() });
   }
 
   // 立即同步
@@ -943,7 +1115,9 @@ async function handleApi(pathname, req, res, url) {
       try {
         const abs = path.join(cd, ...rel.split('/'));
         if (!fs.statSync(abs).isFile()) continue;
-        files[rel] = fs.readFileSync(abs).toString('base64');
+        const raw = fs.readFileSync(abs);
+        const plain = decodeLocalBuf(abs, raw); // 本地加密存储时透明解密
+        files[rel] = Buffer.from(plain).toString('base64');
         mtimes[rel] = Math.round(fs.statSync(abs).mtimeMs);
       } catch { /* 文件已不存在则跳过 */ }
     }
@@ -1091,6 +1265,14 @@ async function handleApi(pathname, req, res, url) {
         config.index.ignoreDirs.push(SYNC_STATE_DIR);
       }
     }
+    if (body.auth && typeof body.auth === 'object') {
+      if (typeof body.auth.enabled === 'boolean') config.auth.enabled = body.auth.enabled;
+      if (typeof body.auth.password === 'string' && body.auth.password.trim()) config.auth.password = body.auth.password;
+      if (body.auth.clearPassword === true) config.auth.password = '';
+      if (config.auth.enabled && !String(config.auth.password || '')) {
+        throw new Error('启用访问口令前请先设置口令');
+      }
+    }
     // 云端目录不写入用户配置的 notesDirs（由云端同步自动管理）
     config.notesDirs = (config.notesDirs || []).filter((d) => !isCloudPath(d));
     config.notesDir = config.notesDirs[0] || cloudDirPath();
@@ -1108,6 +1290,7 @@ async function handleApi(pathname, req, res, url) {
       deepseek: config.deepseek,
       ai: config.ai,
       index: config.index,
+      auth: config.auth,
     });
     await rebuildIndexerAsync();
     cloudSync.startTimer();
@@ -1188,7 +1371,7 @@ async function handleApi(pathname, req, res, url) {
     if (!rel) throw new Error('缺少 rel 参数');
     // 多目录模式：用指定目录，否则用 notesDir
     const noteDir = resolveNoteDir(dir);
-    const { content, size, mtimeMs } = await notesApi.readNote(noteDir, rel);
+    const { content, size, mtimeMs } = await readNotePlain(noteDir, rel);
     const doc = indexer.get(indexer.keyFor(noteDir, rel));
     return sendJson(res, 200, {
       relPath: notesApi.toPosix(rel),
@@ -1204,7 +1387,7 @@ if (pathname === '/api/note' && (req.method === 'PUT' || req.method === 'POST'))
     if (!body.rel) throw new Error('缺少 rel');
     if (typeof body.content !== 'string') throw new Error('缺少 content');
     const noteDir = resolveNoteDir(body.dir);
-    await notesApi.writeNote(noteDir, body.rel, body.content);
+    await writeNotePlain(noteDir, body.rel, body.content);
     indexer.add(path.join(noteDir, notesApi.fromPosix(body.rel)));
     scheduleIndexSave();
     touchCloud(noteDir);
@@ -1231,7 +1414,8 @@ if (pathname === '/api/note' && (req.method === 'PUT' || req.method === 'POST'))
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error('文件不存在: ' + rel);
     const st = fs.statSync(abs);
     if (st.size > 8 * 1024 * 1024) throw new Error('draw.io 文件过大（>8MB）');
-    const content = await fsp.readFile(abs, 'utf8');
+    const buf = await fsp.readFile(abs);
+    const content = decodeLocalBuf(abs, buf).toString('utf8');
     return sendJson(res, 200, { relPath: notesApi.toPosix(rel), content, size: st.size, mtimeMs: st.mtimeMs });
   }
 
@@ -1243,8 +1427,7 @@ if (pathname === '/api/note' && (req.method === 'PUT' || req.method === 'POST'))
     if (body.content.length > 16 * 1024 * 1024) throw new Error('内容过大（>16MB）');
     const noteDir = resolveNoteDir(body.dir);
     const abs = notesApi.safeResolve(noteDir, body.rel);
-    await fsp.mkdir(path.dirname(abs), { recursive: true });
-    await fsp.writeFile(abs, body.content, 'utf8');
+    await writeLocalPlain(abs, body.content);
     touchCloud(noteDir);
     return sendJson(res, 200, { ok: true, relPath: notesApi.toPosix(body.rel) });
   }
@@ -1419,22 +1602,36 @@ if (pathname === '/api/note' && (req.method === 'PUT' || req.method === 'POST'))
       '.gradle': 'text/plain; charset=utf-8',
       '.cmake': 'text/plain; charset=utf-8',
     }[/\.(drawio|draw\.io)$/i.test(abs) ? '.drawio' : ext] || 'application/octet-stream';
-    res.writeHead(200, { 'Content-Type': mime });
-    const stream = fs.createReadStream(abs);
-    stream.on('error', (err) => {
-      console.error(`[Cognote] 文件读取失败: ${abs} - ${err.message}`);
-      const friendly = ['ETIMEDOUT', 'EIO', 'ENETDOWN', 'ENETUNREACH'].includes(err.code)
-        ? '文件内容未下载到本地（云同步未就绪），请打开飞牛同步或检查 NAS 连接后重试'
-        : '文件读取失败: ' + err.message;
-      if (!res.headersSent) {
-        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end(friendly);
-      } else {
-        stream.destroy();
+    try {
+      // 云同步目录可能是本地加密文件：需透明解密后再返回
+      if (isCloudPath(abs)) {
+        const buf = await fsp.readFile(abs);
+        const plain = decodeLocalBuf(abs, buf);
+        res.writeHead(200, { 'Content-Type': mime, 'Content-Length': plain.length });
+        res.end(plain);
+        return;
       }
-    });
-    stream.pipe(res);
-    return;
+      res.writeHead(200, { 'Content-Type': mime });
+      const stream = fs.createReadStream(abs);
+      stream.on('error', (err) => {
+        console.error(`[Cognote] 文件读取失败: ${abs} - ${err.message}`);
+        const friendly = ['ETIMEDOUT', 'EIO', 'ENETDOWN', 'ENETUNREACH'].includes(err.code)
+          ? '文件内容未下载到本地（云同步未就绪），请打开飞牛同步或检查 NAS 连接后重试'
+          : '文件读取失败: ' + err.message;
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end(friendly);
+        } else {
+          stream.destroy();
+        }
+      });
+      stream.pipe(res);
+      return;
+    } catch (err) {
+      const msg = String((err && err.message) || err);
+      if (/加密口令/.test(msg)) return sendJson(res, 400, { ok: false, error: msg });
+      if (!res.headersSent) return sendJson(res, 500, { ok: false, error: '文件读取失败: ' + msg });
+    }
   }
 
   if (pathname === '/api/upload' && req.method === 'POST') {
@@ -1511,8 +1708,7 @@ if (pathname === '/api/note' && (req.method === 'PUT' || req.method === 'POST'))
       // 云端笔记的附件存到云端目录（随笔记一起同步到服务器）
       const baseDir = uploadDirField && isCloudPath(uploadDirField) ? cloudDirPath() : config.notesDir;
       const abs = notesApi.safeResolve(baseDir, relPath);
-      await fsp.mkdir(path.dirname(abs), { recursive: true });
-      await fsp.writeFile(abs, body);
+      await writeLocalPlain(abs, body);
       touchCloud(baseDir);
 
       return sendJson(res, 200, {

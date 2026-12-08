@@ -63,38 +63,38 @@ class CloudSync {
   }
 
   // ---------- 端到端加密（cloud.encrypt + cloud.passphrase） ----------
-  // 密钥按口令派生并缓存；未启用加密返回 null（明文模式，行为与旧版完全一致）
-  encKey() {
+  passphrase() {
     const cfg = this.getConfig() || {};
-    if (!cfg.encrypt) return null;
-    if (!cfg.passphrase) throw new Error('已启用云端加密，但尚未设置加密口令（设置 → 云端同步）');
-    if (this._keyCache && this._keyCache.pass === cfg.passphrase) return this._keyCache.key;
-    const key = e2ee.deriveKey(cfg.passphrase);
-    this._keyCache = { pass: cfg.passphrase, key };
+    return String(cfg.passphrase || '');
+  }
+  passKey() {
+    const pass = this.passphrase();
+    if (!pass) return null;
+    if (this._passKeyCache && this._passKeyCache.pass === pass) return this._passKeyCache.key;
+    const key = e2ee.deriveKey(pass);
+    this._passKeyCache = { pass, key };
     return key;
   }
 
-  // 明文 → 待上传字节（加密开启时为密文；AAD 绑定路径）
+  // 云端加密密钥：仅 cloud.encrypt 开启时用于“上传加密/严格要求口令”
+  encKey() {
+    const cfg = this.getConfig() || {};
+    if (!cfg.encrypt) return null;
+    const key = this.passKey();
+    if (!key) throw new Error('已启用云端加密，但尚未设置加密口令（设置 → 云端同步）');
+    return key;
+  }
+
+  // 明文 → 待上传字节（云端加密开启时为密文；AAD 绑定路径）
   encryptFor(plain, rel) {
     const key = this.encKey();
     return key ? e2ee.encrypt(key, plain, rel) : plain;
   }
 
-  // 解密用密钥：加密开启走 encKey（无口令抛错）；加密关闭但本地仍留有口令时也能派生，
-  // 用于「关闭加密」迁移期解密服务端残留的旧密文（关闭加密 ≠ 读不懂旧数据）
-  decKey() {
-    const cfg = this.getConfig() || {};
-    if (!cfg.passphrase) return null;
-    if (this._decKeyCache && this._decKeyCache.pass === cfg.passphrase) return this._decKeyCache.key;
-    const key = e2ee.deriveKey(cfg.passphrase);
-    this._decKeyCache = { pass: cfg.passphrase, key };
-    return key;
-  }
-
   // 服务端字节 → 明文；无魔数返回原样（明文模式/迁移期），口令错返回 plain:null
   decBuf(buf, rel) {
     if (!e2ee.isEncrypted(buf)) return { plain: buf };
-    const key = this.encKey() || this.decKey(); // 加密开启但没口令 → encKey 已抛明确错误
+    const key = this.encKey() || this.passKey(); // 开启云端加密但没口令 → encKey 已抛明确错误
     if (!key) return { plain: null, error: new Error('云端为加密数据，但尚未设置加密口令') };
     try {
       return { plain: e2ee.decrypt(key, buf, rel) };
@@ -103,9 +103,42 @@ class CloudSync {
     }
   }
 
-  // 本地明文在同步状态里的 hash 口径（加密开启 = 密文 hash，与服务端 manifest 一致）
+  // 本地明文在同步状态里的 hash 口径（云端加密开启 = 云端密文 hash，与服务端 manifest 一致）
   hashOf(plain, rel) {
     return sha256(this.encryptFor(plain, rel));
+  }
+
+  // ---------- 本地磁盘加密（cloud.localEncrypt，仅云端同步目录） ----------
+  localEncryptEnabled() {
+    const cfg = this.getConfig() || {};
+    return !!(cfg.localEncrypt && this.passphrase());
+  }
+  localEncKey() {
+    if (!this.localEncryptEnabled()) return null;
+    return this.passKey();
+  }
+  decodeLocalDisk(buf, rel) {
+    if (!e2ee.isEncrypted(buf)) return { plain: buf };
+    const key = this.passKey();
+    if (!key) return { plain: null, error: new Error('本地云同步文件为加密数据，但尚未设置加密口令') };
+    try {
+      return { plain: e2ee.decrypt(key, buf, rel) };
+    } catch (e) {
+      return { plain: null, error: e };
+    }
+  }
+  encodeLocalDisk(plain, rel) {
+    const key = this.localEncKey();
+    return key ? e2ee.encrypt(key, plain, rel) : plain;
+  }
+  async writeLocalFile(abs, plain, rel, mtimeMs) {
+    await fsp.mkdir(path.dirname(abs), { recursive: true });
+    const out = this.encodeLocalDisk(plain, rel);
+    await fsp.writeFile(abs, out);
+    if (mtimeMs) {
+      try { await fsp.utimes(abs, new Date(mtimeMs), new Date(mtimeMs)); } catch {}
+    }
+    return out;
   }
 
   // ---------- 定时 / 延迟触发 ----------
@@ -123,6 +156,7 @@ class CloudSync {
   stopTimer() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.debounce) { clearTimeout(this.debounce); this.debounce = null; }
   }
 
   // 本地变更后的防抖触发（3 秒合并多次保存）
@@ -134,6 +168,14 @@ class CloudSync {
       this.debounce = null;
       this.syncNow().catch((e) => console.error(`[cloud] 自动同步失败: ${e.message}`));
     }, ms);
+  }
+
+  async waitIdle(timeoutMs = 15000) {
+    const start = Date.now();
+    while (this.syncing) {
+      if (Date.now() - start > timeoutMs) throw new Error('云端同步正在进行中，请稍后再试');
+      await new Promise((r) => setTimeout(r, 200));
+    }
   }
 
   // ---------- 文件扫描 ----------
@@ -181,26 +223,36 @@ class CloudSync {
           try {
             let buf = await fsp.readFile(abs);
             const st = await fsp.stat(abs);
-            // 自愈 + 防双层加密：本地正常永远是明文。若发现密文（如同步事故、
-            // 旧版进程把服务端密文直落盘），尝试解密并写回明文修复乱码；
-            // 解密失败（口令不符）则原样保留并按原字节做 hash——
-            // 绝不能对密文再次 encryptFor（会产生双层密文，对端只能解一层仍是乱码，
-            // 且会持续污染云端）。
-            if (e2ee.isEncrypted(buf)) {
-              const healed = self.decBuf(buf, rel);
-              if (healed.plain) {
-                await fsp.writeFile(abs, healed.plain).catch(() => {});
-                buf = healed.plain;
+            let plain = buf;
+            const localEncrypted = e2ee.isEncrypted(buf);
+
+            if (localEncrypted) {
+              if (self.localEncryptEnabled()) {
+                // 本地加密存储开启：落盘密文是预期状态，解密得到明文参与同步
+                const dec = self.decodeLocalDisk(buf, rel);
+                if (!dec.plain) {
+                  console.warn(`[cloud] 本地加密文件无法解密（口令不一致？），跳过: ${rel}`);
+                  continue;
+                }
+                plain = dec.plain;
               } else {
-                console.warn(`[cloud] 本地文件为密文且无法解密（口令不一致？），按原样处理不二次加密: ${rel}`);
-                out.push({ path: rel, hash: sha256(buf), mtimeMs: Math.round(st.mtimeMs), _buf: buf });
-                continue;
+                // 本地未开启加密但磁盘是密文：尝试自愈为明文（兼容旧事故/迁移）
+                const healed = self.decBuf(buf, rel);
+                if (healed.plain) {
+                  await fsp.writeFile(abs, healed.plain).catch(() => {});
+                  plain = healed.plain;
+                  buf = healed.plain;
+                } else {
+                  console.warn(`[cloud] 本地文件为密文且无法解密（口令不一致？），按原样处理不二次加密: ${rel}`);
+                  out.push({ path: rel, hash: sha256(buf), mtimeMs: Math.round(st.mtimeMs), _buf: buf });
+                  continue;
+                }
               }
             }
-            // 加密开启：上传字节为密文（hash 按密文口径），冲突副本写盘需用明文
-            const enc = self.encryptFor(buf, rel);
-            const item = { path: rel, hash: sha256(enc), mtimeMs: Math.round(st.mtimeMs), _buf: enc };
-            if (enc !== buf) item._plain = buf;
+
+            // 上传字节按云端加密开关计算；_plain 始终是明文，供冲突副本/本地落盘使用
+            const enc = self.encryptFor(plain, rel);
+            const item = { path: rel, hash: sha256(enc), mtimeMs: Math.round(st.mtimeMs), _buf: enc, _plain: plain };
             out.push(item);
           } catch { /* 忽略读取失败的文件 */ }
         }
@@ -290,8 +342,7 @@ class CloudSync {
             }
             const cRel = this.conflictName(rel, Date.now());
             const cAbs = path.join(dir, ...cRel.split('/'));
-            await fsp.mkdir(path.dirname(cAbs), { recursive: true });
-            await fsp.writeFile(cAbs, dec.plain);
+            await this.writeLocalFile(cAbs, dec.plain, cRel);
             state.files[cRel] = { hash: this.hashOf(dec.plain, cRel) };
             summary.conflicts++;
             touched.add(cRel);
@@ -306,8 +357,7 @@ class CloudSync {
               const localPlain = lf._plain || lf._buf;
               const cRel = this.conflictName(rel, Date.now());
               const cAbs = path.join(dir, ...cRel.split('/'));
-              await fsp.mkdir(path.dirname(cAbs), { recursive: true });
-              await fsp.writeFile(cAbs, localPlain);
+              await this.writeLocalFile(cAbs, localPlain, cRel);
               state.files[cRel] = { hash: this.hashOf(localPlain, cRel) };
               summary.conflicts++;
             }
@@ -329,9 +379,7 @@ class CloudSync {
             continue;
           }
 
-          await fsp.mkdir(path.dirname(abs), { recursive: true });
-          await fsp.writeFile(abs, dec.plain);
-          try { await fsp.utimes(abs, new Date(item.mtimeMs || Date.now()), new Date(item.mtimeMs || Date.now())); } catch {}
+          await this.writeLocalFile(abs, dec.plain, rel, item.mtimeMs || Date.now());
           state.files[rel] = { hash: item.hash || sha256(buf) };
           summary.pulled++;
           touched.add(rel);

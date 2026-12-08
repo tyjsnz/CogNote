@@ -127,7 +127,7 @@
   <div class="card">
     <div class="logo">📚</div>
     <h1>Cognote</h1>
-    <p class="sub">此实例已开启访问保护，请输入口令继续</p>
+    <p class="sub" id="sub-text">此实例已开启访问保护，请输入口令继续</p>
     <form id="login-form" autocomplete="on">
       <div class="field">
         <input id="password" name="password" type="password" placeholder="访问口令" autocomplete="current-password" autofocus required>
@@ -183,7 +183,15 @@
     }
   });
 
-  // 已登录时直接进入
+  // 锁定跳转时给出提示
+  const params = new URLSearchParams(location.search);
+  if (params.get('locked') === '1') {
+    const sub = document.getElementById('sub-text');
+    if (sub) sub.textContent = 'Cognote 已锁定，请输入口令解锁';
+    document.title = '已锁定 · Cognote';
+  }
+
+  // 已登录时直接进入（锁定场景不会命中，因为会话已清除）
   fetch('/api/auth').then((r) => r.json()).then((d) => {
     if (d && d.enabled && d.authenticated) location.replace('/');
   }).catch(() => {});

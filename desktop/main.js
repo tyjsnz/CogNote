@@ -220,6 +220,29 @@ function buildMenu() {
       ],
     }] : []),
     {
+      label: '文件',
+      submenu: [
+        {
+          label: '锁定 Cognote',
+          accelerator: 'CmdOrCtrl+L',
+          click: () => {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            mainWindow.webContents.executeJavaScript(`
+              (async () => {
+                const btn = document.getElementById('btn-lock');
+                if (btn && !btn.classList.contains('hidden')) { btn.click(); return; }
+                // 未启用锁定时提示
+                if (window.toast) window.toast('请先在设置中启用访问口令后再使用锁定', true);
+                const s = document.getElementById('btn-settings'); if (s) s.click();
+              })().catch(()=>{})
+            `).catch(() => {});
+          },
+        },
+        { type: 'separator' },
+        ...(isMac ? [] : [{ role: 'quit', label: '退出' }]),
+      ],
+    },
+    {
       label: '编辑',
       submenu: [
         { role: 'undo', label: '撤销' },
