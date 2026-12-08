@@ -3282,6 +3282,13 @@
       baseUrl: baseUrl || defaults.baseUrl,
       model: model || defaults.model,
     };
+    // 访问口令 / 锁定（必须先解析，再组装 body）
+    const authEnabled = !!$('#cfg-auth-enabled')?.checked;
+    const authPassword = $('#cfg-auth-password')?.value || '';
+    if (authEnabled && !authPassword.trim() && !state.config?.auth?.passwordSet) {
+      return toast('启用访问口令前请先设置口令', true);
+    }
+
     const body = {
       notesDirs,
       reviewDirs,
@@ -3292,13 +3299,6 @@
     };
     if (!aiConfig.apiKey) delete body.ai.apiKey;
     if (!authPassword.trim()) delete body.auth.password;
-
-    // 访问口令 / 锁定
-    const authEnabled = !!$('#cfg-auth-enabled')?.checked;
-    const authPassword = $('#cfg-auth-password')?.value || '';
-    if (authEnabled && !authPassword.trim() && !state.config?.auth?.passwordSet) {
-      return toast('启用访问口令前请先设置口令', true);
-    }
 
     // 云端同步配置（地址 / Token / 目录 / 开关）—— 先本地校验，避免保存一半才报错
     const cloudEnabled = $('#cfg-cloud-enabled').checked;
