@@ -2264,10 +2264,23 @@
     return { title, tags, body };
   }
 
+  function normalizeMarkdownForSave(src) {
+    if (typeof src !== 'string' || !src) return src || '';
+    if (window.normalizeMarkdownSource) return window.normalizeMarkdownSource(src);
+    let t = src.replace(/\r\n?/g, '\n');
+    t = t.replace(/[ \t]*\^\^[ \t]*/g, '');
+    t = t.replace(/(`{3,}|`{2})(?=\s*$)/gm, (m) => (m.length === 2 ? '' : m));
+    t = t.replace(/^[\t ]+(?=[-*+\d>])/gm, (ws) => ws.replace(/\t/g, '  '));
+    t = t.replace(/^(\d+[.)])[ \t]+/gm, '$1 ');
+    t = t.replace(/^([-*+])[ \t]+/gm, '$1 ');
+    return t;
+  }
+
   async function saveNote() {
     const title = $('#edit-title').value.trim();
     const tags = $('#edit-tags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
     let body = vditor ? vditor.getValue() : '';
+    body = normalizeMarkdownForSave(body);
 
     let oldContent = '';
     let newRel;

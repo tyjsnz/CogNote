@@ -367,8 +367,33 @@
     return html;
   }
 
+  function normalizeMarkdownSource(src) {
+    if (typeof src !== 'string' || !src) return src || '';
+    let t = src.replace(/\r\n?/g, '\n');
+    // 清理常见 AI/粘贴残留标记与缩进问题（不触碰代码围栏内部）
+    const lines = t.split('\n');
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*```/.test(lines[i])) { inFence = !inFence; continue; }
+      if (inFence) continue;
+      // 残留 ^^（AI 标注/插入语法残留，本渲染器不支持）
+      lines[i] = lines[i].replace(/\^\^+/g, '');
+      // 行尾残留多余反引号（如 **`PARAM`**``）
+      lines[i] = lines[i].replace(/(^|[^`])``+[ \t]*$/g, '$1');
+      // 统一行首缩进：Tab -> 两个空格，避免列表层级错乱
+      lines[i] = lines[i].replace(/^[\t ]+(?=[-*+\d>])/, (ws) => ws.replace(/\t/g, '  '));
+      // 兼容“1.\t内容”/“- \t内容”形式
+      lines[i] = lines[i].replace(/^(\s*\d+[.)])[ \t]+/, '$1 ');
+      lines[i] = lines[i].replace(/^(\s*[-*+])[ \t]+/, '$1 ');
+      // 清理行尾多余空白
+      lines[i] = lines[i].replace(/[ \t]+$/g, '');
+    }
+    return lines.join('\n');
+  }
+
+  global.normalizeMarkdownSource = normalizeMarkdownSource;
   global.renderMarkdown = (src) => {
     headingSeq = 0;
-    return render(src);
+    return render(normalizeMarkdownSource(src));
   };
 })(typeof window !== 'undefined' ? window : globalThis);
