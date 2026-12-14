@@ -2316,12 +2316,20 @@
       return;
     }
 
+    // 标题字段与正文首个一级标题同步：修改标题后保存能生效
+    if (title) {
+      if (/^\s*#\s+.+$/m.test(body)) {
+        body = body.replace(/^(\s*)#\s+.+$/m, '$1# ' + title);
+      } else {
+        body = '# ' + title + '\n\n' + body.replace(/^\n+/, '');
+      }
+    }
+
     let content;
-    const header = title && !/^\s*#\s+/.test(body) ? '# ' + title + '\n\n' : '';
     if (tags.length) {
-      content = '---\ntags: [' + tags.map((t) => '"' + t.replace(/"/g, '') + '"').join(', ') + ']\n---\n\n' + header + body;
+      content = '---\ntags: [' + tags.map((t) => '"' + t.replace(/"/g, '') + '"').join(', ') + ']\n---\n\n' + body.replace(/^\n+/, '');
     } else {
-      content = header + body;
+      content = body.replace(/^\n+/, '');
     }
 
     await api('/api/note', {
