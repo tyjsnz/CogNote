@@ -41,7 +41,9 @@ if (!config.token) {
 
 const FILES_DIR = path.join(config.dataDir, 'files');
 const MANIFEST_PATH = path.join(config.dataDir, 'manifest.json');
+const ASSETS_DIR = path.join(config.dataDir, 'assets');
 fs.mkdirSync(FILES_DIR, { recursive: true });
+fs.mkdirSync(ASSETS_DIR, { recursive: true });
 
 // 分享查看页（静态 HTML，加载一次）
 let SHARE_VIEWER_HTML = '<!DOCTYPE html><html><body>分享页未找到</body></html>';
@@ -86,6 +88,21 @@ function absOf(rel) {
   const abs = path.join(FILES_DIR, ...rel.split('/'));
   if (abs !== FILES_DIR && !abs.startsWith(FILES_DIR + path.sep)) throw new Error('非法路径');
   return abs;
+}
+
+function safeAssetName(name) {
+  const n = String(name || '').trim();
+  if (!n || n.length > 200) return null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(n)) return null;
+  if (n.includes('..')) return null;
+  return n;
+}
+function assetAbsOf(name) {
+  const n = safeAssetName(name);
+  if (!n) throw new Error('非法资产名');
+  const abs = path.join(ASSETS_DIR, n);
+  if (abs !== ASSETS_DIR && !abs.startsWith(ASSETS_DIR + path.sep)) throw new Error('非法资产路径');
+  return { name: n, abs };
 }
 
 function sha256(buf) {
@@ -665,6 +682,28 @@ const server = http.createServer(async (req, res) => {
       const rel = safeRel(body.path);
       if (!rel) return sendJson(res, 400, { ok: false, error: '非法路径' });
       return sendJson(res, 200, await applyDelete(rel));
+    }
+
+    // ---------- 云端图片/二进制资产（不进入同步 manifest；用于笔记内云端图片引用） ----------
+    if (p === '/api/asset' && req.method === 'PUT') {
+      const body = await readBody(req, LIMIT);
+      const { name, abs } = assetAbsOf(body.name);
+      const buf = Buffer.from(String(body.content || ''), 'base64');
+      if (!buf.length) return sendJson(res, 400, { ok: false, error: '资产内容为空' });
+      if (buf.length > Math.max(2, config.maxFileMb) * 1048576) return sendJson(res, 413, { ok: false, error: '资产过大' });
+      // 幂等：已存在且非空则直接返回（客户端按内容hash命名）
+      try {
+        const st = await fsp.stat(abs);
+        if (st.isFile() && st.size > 0) return sendJson(res, 200, { ok: true, name, existed: true, size: st.size });
+      } catch {}
+      await fsp.writeFile(abs, buf);
+      return sendJson(res, 200, { ok: true, name, existed: false, size: buf.length });
+    }
+    if (p === '/api/asset' && req.method === 'GET') {
+      const { name, abs } = assetAbsOf(url.searchParams.get('name'));
+      let buf;
+      try { buf = await fsp.readFile(abs); } catch { return sendJson(res, 404, { ok: false, error: '资产不存在' }); }
+      return sendJson(res, 200, { ok: true, name, content: buf.toString('base64'), size: buf.length });
     }
     return sendJson(res, 404, { ok: false, error: '接口不存在' });
   } catch (err) {

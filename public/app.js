@@ -2332,14 +2332,21 @@
       content = body.replace(/^\n+/, '');
     }
 
-    await api('/api/note', {
+    const saveRes = await api('/api/note', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rel: newRel, content, dir: targetDir }),
     });
+    if (saveRes && typeof saveRes.content === 'string') {
+      content = saveRes.content;
+    }
     cleanupRemovedImages(oldContent, content).catch(() => {});
     const savedTreeRel = applyDirPrefix(newRel, targetDir);
-    toast('已保存: ' + savedTreeRel);
+    if (saveRes && saveRes.localized) {
+      toast(`已保存: ${savedTreeRel}（已本地化 ${saveRes.localized} 张远程图片）`);
+    } else {
+      toast('已保存: ' + savedTreeRel);
+    }
     await Promise.all([loadTree(), loadTags(), loadStats()]);
     await openNote(savedTreeRel);
   }
@@ -3245,6 +3252,8 @@
     const ignoreDirs = (state.config.index?.ignoreDirs || []).filter((d) => d !== '_attachments' && d !== '.cognote-sync');
     $('#cfg-ignore-dirs').value = ignoreDirs.join(', ');
     $('#cfg-multi-dir-index').checked = !!state.config.multiDirIndex;
+    const localizeImages = $('#cfg-localize-remote-images');
+    if (localizeImages) localizeImages.checked = !!(state.config.attachments && state.config.attachments.localizeRemoteImages);
     // 云端同步
     const cloud = state.config.cloud || {};
     $('#cfg-cloud-enabled').checked = !!cloud.enabled;
@@ -3315,6 +3324,7 @@
       reviewDirs,
       multiDirIndex: $('#cfg-multi-dir-index').checked,
       index: { ignoreDirs },
+      attachments: { localizeRemoteImages: !!$('#cfg-localize-remote-images')?.checked },
       ai: aiConfig,
       auth: { enabled: authEnabled, password: authPassword },
     };

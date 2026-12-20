@@ -25,6 +25,9 @@
       ".cognote-sync"
     ]
   },
+  "attachments": {
+    "localizeRemoteImages": false
+  },
   "reviewDirs": [],
   "cloud": {
     "enabled": false,

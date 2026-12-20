@@ -39,6 +39,8 @@ const DEFAULT_CONFIG = {
   deepseek: { apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', timeoutMs: 120000 },
   ai: { provider: 'deepseek', apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', timeoutMs: 120000 },
   index: { maxFileSizeKb: 2048, ignoreDirs: ['.git', 'node_modules', 'img', 'images', '.obsidian', '.trash', '.vscode', '_attachments', '.cognote-sync'] },
+  // 附件：复制/保存时可选把远程图片本地化（默认关闭）
+  attachments: { localizeRemoteImages: false },
   // 云端同步：dir 留空时自动使用 <EXE_DIR>/云端同步
   cloud: { enabled: false, url: '', token: '', dir: '', intervalSec: 60, encrypt: false, passphrase: '', localEncrypt: false },
   // 自动更新：url 留空使用官网默认更新源（downloads/latest.json）
@@ -71,6 +73,7 @@ function loadConfig() {
     cfg.ai = { ...DEFAULT_CONFIG.ai, ...(cfg.ai || {}) };
     cfg.index = { ...DEFAULT_CONFIG.index, ...(cfg.index || {}) };
     cfg.cloud = { ...DEFAULT_CONFIG.cloud, ...(cfg.cloud || {}) };
+    cfg.attachments = { ...DEFAULT_CONFIG.attachments, ...(cfg.attachments || {}) };
     cfg.auth = { ...DEFAULT_CONFIG.auth, ...(cfg.auth || {}) };
     if (!cfg.index.ignoreDirs.includes('_attachments')) cfg.index.ignoreDirs.push('_attachments');
     if (!cfg.index.ignoreDirs.includes(SYNC_STATE_DIR)) cfg.index.ignoreDirs.push(SYNC_STATE_DIR);
@@ -84,7 +87,7 @@ function loadConfig() {
     return cfg;
   } catch (err) {
     const base = (IS_PKG || IS_DESKTOP) ? DEFAULT_CONFIG : JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
-    const cfg = { ...base, deepseek: { ...DEFAULT_CONFIG.deepseek, ...(base.deepseek || {}) }, ai: { ...DEFAULT_CONFIG.ai, ...(base.ai || {}) }, index: { ...DEFAULT_CONFIG.index, ...(base.index || {}) }, cloud: { ...DEFAULT_CONFIG.cloud, ...(base.cloud || {}) }, auth: { ...DEFAULT_CONFIG.auth, ...(base.auth || {}) } };
+    const cfg = { ...base, deepseek: { ...DEFAULT_CONFIG.deepseek, ...(base.deepseek || {}) }, ai: { ...DEFAULT_CONFIG.ai, ...(base.ai || {}) }, index: { ...DEFAULT_CONFIG.index, ...(base.index || {}) }, cloud: { ...DEFAULT_CONFIG.cloud, ...(base.cloud || {}) }, attachments: { ...DEFAULT_CONFIG.attachments, ...(base.attachments || {}) }, auth: { ...DEFAULT_CONFIG.auth, ...(base.auth || {}) } };
     if (!cfg.index.ignoreDirs.includes('_attachments')) cfg.index.ignoreDirs.push('_attachments');
     if (!cfg.index.ignoreDirs.includes(SYNC_STATE_DIR)) cfg.index.ignoreDirs.push(SYNC_STATE_DIR);
     if (!cfg.notesDirs || !cfg.notesDirs.length) {
@@ -252,6 +255,16 @@ function cloudDirPath() {
 function cloudEnabled() {
   return !!(config.cloud && config.cloud.enabled);
 }
+
+function cloudConfigured() {
+  const c = config.cloud || {};
+  return !!(c.enabled && String(c.url || '').trim() && String(c.token || '').trim());
+}
+
+function cloudApiBase() {
+  return String((config.cloud && config.cloud.url) || '').trim().replace(/\/+$/, '');
+}
+
 
 function cloudPassphrase() {
   return String((config.cloud && config.cloud.passphrase) || '');
@@ -1265,7 +1278,11 @@ async function handleApi(pathname, req, res, url) {
         config.index.ignoreDirs.push(SYNC_STATE_DIR);
       }
     }
-    if (body.auth && typeof body.auth === 'object') {
+    if (body.attachments && typeof body.attachments === 'object') {
+      config.attachments = { ...(config.attachments || {}), ...body.attachments };
+      config.attachments.localizeRemoteImages = !!config.attachments.localizeRemoteImages;
+    }
+  if (body.auth && typeof body.auth === 'object') {
       if (typeof body.auth.enabled === 'boolean') config.auth.enabled = body.auth.enabled;
       if (typeof body.auth.password === 'string' && body.auth.password.trim()) config.auth.password = body.auth.password;
       if (body.auth.clearPassword === true) config.auth.password = '';
@@ -1290,6 +1307,7 @@ async function handleApi(pathname, req, res, url) {
       deepseek: config.deepseek,
       ai: config.ai,
       index: config.index,
+      attachments: config.attachments,
       auth: config.auth,
     });
     await rebuildIndexerAsync();
@@ -1382,19 +1400,237 @@ async function handleApi(pathname, req, res, url) {
     });
   }
 
+  // ---------- 远程图片本地化（可选） ----------
+  // 本地笔记：存到本地 DATA_DIR/_localized_assets（不在笔记索引目录内）。
+  // 云端同步笔记（方案2）：上传到 sync-server 资产存储，笔记引用 /api/cloud-asset?name=...，
+  // 其他设备只同步笔记，按需通过本服务代理拉取并缓存（支持云端E2EE解密）。
+  const LOCAL_ASSET_DIRNAME = '_localized_assets';
+  const CLOUD_ASSET_CACHE_DIRNAME = '_cloud_assets_cache';
+  function localAssetDir() {
+    const dir = path.join(DATA_DIR, LOCAL_ASSET_DIRNAME);
+    try { fs.mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
+    return dir;
+  }
+  function localAssetUrl(filename) {
+    return '/api/file?rel=' + encodeURIComponent(LOCAL_ASSET_DIRNAME + '/' + filename) + '&asset=local';
+  }
+  function isLocalAssetRel(rel) {
+    const p = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    return p === LOCAL_ASSET_DIRNAME || p.startsWith(LOCAL_ASSET_DIRNAME + '/');
+  }
+  function resolveLocalAssetAbs(rel) {
+    const p = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!isLocalAssetRel(p)) return null;
+    const name = path.posix.basename(p);
+    if (!name || name === '.' || name === '..') return null;
+    return path.join(localAssetDir(), name);
+  }
+
+  function cloudAssetCacheDir() {
+    const dir = path.join(DATA_DIR, CLOUD_ASSET_CACHE_DIRNAME);
+    try { fs.mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
+    return dir;
+  }
+  function safeAssetName(name) {
+    const n = String(name || '').trim();
+    if (!n || n.length > 200) return null;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(n)) return null;
+    if (n.includes('..')) return null;
+    return n;
+  }
+  function cloudAssetUrl(name) {
+    return '/api/cloud-asset?name=' + encodeURIComponent(name);
+  }
+  function cloudAssetCachePath(name) {
+    const n = safeAssetName(name);
+    if (!n) return null;
+    return path.join(cloudAssetCacheDir(), n);
+  }
+
+  async function uploadCloudAsset(name, buf) {
+    const base = cloudApiBase();
+    const token = String((config.cloud && config.cloud.token) || '').trim();
+    if (!base || !token) throw new Error('云端同步未配置，无法上传云端图片资产');
+    const resp = await fetch(base + '/api/asset', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + token,
+      },
+      body: JSON.stringify({ name, content: Buffer.from(buf).toString('base64') }),
+      signal: AbortSignal.timeout(30000),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + resp.status));
+    return data;
+  }
+
+  async function fetchCloudAssetBuf(name) {
+    const base = cloudApiBase();
+    const token = String((config.cloud && config.cloud.token) || '').trim();
+    if (!base || !token) throw new Error('云端同步未配置，无法读取云端图片资产');
+    const resp = await fetch(base + '/api/asset?name=' + encodeURIComponent(name), {
+      method: 'GET',
+      headers: { 'Authorization': 'Bearer ' + token },
+      signal: AbortSignal.timeout(30000),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.ok === false || !data.content) throw new Error(data.error || ('HTTP ' + resp.status));
+    const buf = Buffer.from(String(data.content), 'base64');
+    if (!buf.length) throw new Error('云端资产为空');
+    // 兼容云端E2EE：资产内容可能是密文（AAD=name）
+    if (e2ee.isEncrypted(buf)) {
+      const key = cloudPassKey();
+      if (!key) throw new Error('云端资产已加密，但未设置加密口令');
+      return e2ee.decrypt(key, buf, name);
+    }
+    return buf;
+  }
+
+  function remoteImageExt(urlStr, contentType) {
+    const ct = String(contentType || '').toLowerCase().split(';')[0].trim();
+    const byCt = { 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp', 'image/svg+xml': '.svg', 'image/avif': '.avif', 'image/bmp': '.bmp' };
+    if (byCt[ct]) return byCt[ct];
+    try {
+      const u = new URL(urlStr);
+      const m = (u.pathname || '').toLowerCase().match(/\.(jpe?g|png|gif|webp|svg|avif|bmp)$/);
+      if (m) return m[0] === '.jpeg' ? '.jpg' : m[0];
+    } catch { /* ignore */ }
+    return '.img';
+  }
+
+  async function downloadRemoteImage(urlStr) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
+    try {
+      const resp = await fetch(urlStr, {
+        signal: ctrl.signal,
+        redirect: 'follow',
+        headers: { 'User-Agent': 'Cognote/1.0 (+local image cache)' },
+      });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+      if (ct && !ct.startsWith('image/')) throw new Error('not-image:' + ct);
+      const ab = await resp.arrayBuffer();
+      const buf = Buffer.from(ab);
+      if (!buf.length) throw new Error('empty');
+      if (buf.length > 10 * 1024 * 1024) throw new Error('too-large');
+      return { buf, contentType: ct };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function localizeRemoteImagesInContent(noteDir, _relPath, content) {
+    if (!config.attachments?.localizeRemoteImages) return { content, changed: 0 };
+    if (typeof content !== 'string' || !content) return { content, changed: 0 };
+    if (!/https?:\/\//i.test(content)) return { content, changed: 0 };
+
+    const useCloudAsset = !!(noteDir && isCloudPath(noteDir) && cloudConfigured());
+    const assetDir = localAssetDir();
+    const cache = new Map(); // url -> local markdown url
+    let changed = 0;
+
+    async function localize(urlStr) {
+      if (cache.has(urlStr)) return cache.get(urlStr);
+      const safe = String(urlStr || '').trim();
+      if (!/^https?:\/\//i.test(safe)) { cache.set(urlStr, null); return null; }
+      if (/^https?:\/\/(127\.0\.0\.1|localhost)([:/]|$)/i.test(safe)) { cache.set(urlStr, null); return null; }
+      try {
+        const { buf, contentType } = await downloadRemoteImage(safe);
+        const ext = remoteImageExt(safe, contentType);
+        const hash = crypto.createHash('sha1').update(safe).digest('hex').slice(0, 16);
+        const filename = `remote-${hash}${ext}`;
+
+        if (useCloudAsset) {
+          // 方案2：云端笔记图片上传到 sync-server 资产存储；笔记只保留云端资产引用。
+          // 其他设备同步笔记后按需通过 /api/cloud-asset 拉取并缓存。
+          let uploadBuf = buf;
+          if (config.cloud && config.cloud.encrypt) {
+            const key = cloudPassKey();
+            if (!key) throw new Error('云端加密已开启，但未设置加密口令，无法上传图片资产');
+            uploadBuf = e2ee.encrypt(key, buf, filename); // AAD=filename
+          }
+          await uploadCloudAsset(filename, uploadBuf);
+          // 本机也写一份缓存，避免刚保存后立刻再走网络
+          const cachePath = cloudAssetCachePath(filename);
+          if (cachePath && !fs.existsSync(cachePath)) {
+            try { await fsp.writeFile(cachePath, buf); } catch {}
+          }
+          const localUrl = cloudAssetUrl(filename);
+          cache.set(urlStr, localUrl);
+          return localUrl;
+        }
+
+        // 本地/未配置云端：落到本地不索引目录
+        const abs = path.join(assetDir, filename);
+        if (!fs.existsSync(abs)) {
+          await fsp.writeFile(abs, buf);
+        }
+        const localUrl = localAssetUrl(filename);
+        cache.set(urlStr, localUrl);
+        return localUrl;
+      } catch (e) {
+        console.warn('[Cognote] 远程图片本地化失败:', safe, e.message);
+        cache.set(urlStr, null);
+        return null;
+      }
+    }
+
+    // markdown images
+    const mdMatches = [...content.matchAll(/!\[([^\]]*)\]\((https?:\/\/[^)\s]+)(\s+["'][^"']*["'])?\)/g)];
+    let out = content;
+    for (const m of mdMatches) {
+      const full = m[0];
+      const alt = m[1] || '';
+      const urlStr = m[2];
+      const title = m[3] || '';
+      const localUrl = await localize(urlStr);
+      if (localUrl) {
+        const rep = `![${alt}](${localUrl}${title})`;
+        if (rep !== full) { out = out.split(full).join(rep); changed++; }
+      }
+    }
+
+    // html <img src="http...">
+    const htmlMatches = [...out.matchAll(/(<img\b[^>]*?\bsrc\s*=\s*["'])(https?:\/\/[^"']+)(["'][^>]*>)/gi)];
+    for (const m of htmlMatches) {
+      const full = m[0];
+      const prefix = m[1];
+      const urlStr = m[2];
+      const suffix = m[3];
+      const localUrl = await localize(urlStr);
+      if (localUrl) {
+        const rep = `${prefix}${localUrl}${suffix}`;
+        if (rep !== full) { out = out.split(full).join(rep); changed++; }
+      }
+    }
+
+    return { content: out, changed };
+  }
 if (pathname === '/api/note' && (req.method === 'PUT' || req.method === 'POST')) {
     const body = await readBody(req);
     if (!body.rel) throw new Error('缺少 rel');
     if (typeof body.content !== 'string') throw new Error('缺少 content');
     const noteDir = resolveNoteDir(body.dir);
-    await writeNotePlain(noteDir, body.rel, body.content);
+    let content = body.content;
+    let localized = 0;
+    try {
+      const loc = await localizeRemoteImagesInContent(noteDir, body.rel, content);
+      content = loc.content;
+      localized = loc.changed || 0;
+    } catch (e) {
+      console.warn('[Cognote] 图片本地化跳过:', e.message);
+    }
+    await writeNotePlain(noteDir, body.rel, content);
     indexer.add(path.join(noteDir, notesApi.fromPosix(body.rel)));
     scheduleIndexSave();
     touchCloud(noteDir);
-    return sendJson(res, 200, { ok: true, relPath: notesApi.toPosix(body.rel) });
+    return sendJson(res, 200, { ok: true, relPath: notesApi.toPosix(body.rel), content, localized });
   }
 
-  // ---------- draw.io 原生文件（.drawio / .draw.io）读写 ----------
+  
+// ---------- draw.io 原生文件（.drawio / .draw.io）读写 ----------
   // 只允许这两种后缀，避免变成任意文件写入接口
   const DRAWIO_FILE_RE = /\.(drawio|draw\.io)$/i;
   if (pathname === '/api/drawio' && req.method === 'GET') {
@@ -1518,21 +1754,54 @@ if (pathname === '/api/note' && (req.method === 'PUT' || req.method === 'POST'))
     return sendJson(res, 200, { ok: true });
   }
 
+  if (pathname === '/api/cloud-asset' && req.method === 'GET') {
+    const name = safeAssetName(url.searchParams.get('name'));
+    if (!name) throw new Error('非法资产名');
+    const cachePath = cloudAssetCachePath(name);
+    let buf = null;
+    if (cachePath && fs.existsSync(cachePath)) {
+      try { buf = await fsp.readFile(cachePath); } catch { buf = null; }
+    }
+    if (!buf) {
+      buf = await fetchCloudAssetBuf(name);
+      if (cachePath) {
+        try { await fsp.writeFile(cachePath, buf); } catch {}
+      }
+    }
+    const ext = path.extname(name).toLowerCase();
+    const mime = {
+      '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+      '.webp': 'image/webp', '.svg': 'image/svg+xml', '.avif': 'image/avif', '.bmp': 'image/bmp',
+    }[ext] || 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': mime, 'Content-Length': buf.length, 'Cache-Control': 'private, max-age=31536000' });
+    res.end(buf);
+    return;
+  }
+
   if (pathname === '/api/file' && req.method === 'GET') {
     const rel = url.searchParams.get('rel');
     const dir = url.searchParams.get('dir');
+    const asset = url.searchParams.get('asset');
     if (!rel) throw new Error('缺少 rel 参数');
+    let abs = null;
     let fileDir = dir && fs.existsSync(dir) ? dir : config.notesDir;
-    let abs = notesApi.safeResolve(fileDir, rel);
-    // 附件回退：云端笔记的图片/附件存放在云端目录，主目录找不到时尝试云端目录
-    if ((!fs.existsSync(abs) || !fs.statSync(abs).isFile()) && cloudEnabled() && !isCloudPath(fileDir)) {
-      const cloudAbs = notesApi.safeResolve(cloudDirPath(), rel);
-      if (fs.existsSync(cloudAbs) && fs.statSync(cloudAbs).isFile()) {
-        fileDir = cloudDirPath();
-        abs = cloudAbs;
+    // 本地化图片默认存放在 DATA_DIR/_localized_assets（不被索引），云端笔记也从本地加载
+    const localAssetAbs = (asset === 'local' || isLocalAssetRel(rel)) ? resolveLocalAssetAbs(rel) : null;
+    if (localAssetAbs) {
+      abs = localAssetAbs;
+      fileDir = DATA_DIR;
+    } else {
+      abs = notesApi.safeResolve(fileDir, rel);
+      // 附件回退：云端笔记的图片/附件存放在云端目录，主目录找不到时尝试云端目录
+      if ((!fs.existsSync(abs) || !fs.statSync(abs).isFile()) && cloudEnabled() && !isCloudPath(fileDir)) {
+        const cloudAbs = notesApi.safeResolve(cloudDirPath(), rel);
+        if (fs.existsSync(cloudAbs) && fs.statSync(cloudAbs).isFile()) {
+          fileDir = cloudDirPath();
+          abs = cloudAbs;
+        }
       }
     }
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error('文件不存在: ' + rel);
+    if (!abs || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error('文件不存在: ' + rel);
     const ext = path.extname(abs).toLowerCase();
     const mime = {
       '.pdf': 'application/pdf',

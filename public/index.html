@@ -278,6 +278,16 @@
           切换开关或增删笔记目录后会自动重建索引，被删除目录的索引条目会一并从索引表中移除。目录较多时开启会略微增加启动扫描耗时。
         </span>
       </label>
+
+      <label class="check-row">
+        <input id="cfg-localize-remote-images" type="checkbox">
+        <span class="check-row-title">保存时本地化远程图片</span>
+        <span class="check-row-hint">
+          开启后，保存笔记时会自动下载正文中的远程图片（http/https）并改写为本地/云端资产引用。<br>
+          本地笔记：缓存到 <code>data/_localized_assets/</code>（不参与索引）。<br>
+          云端同步笔记（已配置云端同步）：图片上传到云端资产存储，笔记内改为 <code>/api/cloud-asset?name=...</code>；其他设备只同步笔记，打开时按需拉取并本地缓存（支持云端加密解密）。默认关闭。
+        </span>
+      </label>
       <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;">
       <div class="settings-label">☁️ 云端同步</div>
       <label class="check-row">
