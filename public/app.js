@@ -1991,7 +1991,8 @@
         vditor = {
           _editor: cherry,
           getValue() { try { return cherry.getMarkdown(); } catch { return ''; } },
-          setValue(md) { try { cherry.setMarkdown(md || ''); } catch (e) { console.error('setMarkdown 失败', e); } },
+          // 打开即规范化（与保存写回同一规则）：修复外部复制粘贴造成的粘连围栏，编辑器内置预览立即正常
+          setValue(md) { try { cherry.setMarkdown(window.normalizeMarkdownSource ? window.normalizeMarkdownSource(md || '') : (md || '')); } catch (e) { console.error('setMarkdown 失败', e); } },
           insertValue(md) { try { cherry.insert(md, false, false, true); } catch (e) { console.error('insert 失败', e); } },
           setThemeName(name) { try { cherry.setTheme(name); } catch { /* ignore */ } },
         };
@@ -2264,16 +2265,10 @@
     return { title, tags, body };
   }
 
+  // 保存前规范化：统一走 public/markdown.js 的单一规则实现（服务端落盘前也会再做一次）
   function normalizeMarkdownForSave(src) {
     if (typeof src !== 'string' || !src) return src || '';
-    if (window.normalizeMarkdownSource) return window.normalizeMarkdownSource(src);
-    let t = src.replace(/\r\n?/g, '\n');
-    t = t.replace(/[ \t]*\^\^[ \t]*/g, '');
-    t = t.replace(/(`{3,}|`{2})(?=\s*$)/gm, (m) => (m.length === 2 ? '' : m));
-    t = t.replace(/^[\t ]+(?=[-*+\d>])/gm, (ws) => ws.replace(/\t/g, '  '));
-    t = t.replace(/^(\d+[.)])[ \t]+/gm, '$1 ');
-    t = t.replace(/^([-*+])[ \t]+/gm, '$1 ');
-    return t;
+    return window.normalizeMarkdownSource ? window.normalizeMarkdownSource(src) : src;
   }
 
   async function saveNote() {

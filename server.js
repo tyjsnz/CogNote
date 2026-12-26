@@ -13,6 +13,9 @@ const { ReviewManager } = require('./src/review');
 const { CloudSync, SYNC_STATE_DIR } = require('./src/cloudsync');
 const { extractZip } = require('./src/zipextract');
 const e2ee = require('./src/e2ee');
+// 复用前端同一份 Markdown 规范化实现（单一规则源，避免前后端规则漂移）
+require('./public/markdown.js');
+const { normalizeMarkdownSource } = globalThis;
 
 const ROOT = __dirname;
 
@@ -1613,7 +1616,8 @@ if (pathname === '/api/note' && (req.method === 'PUT' || req.method === 'POST'))
     if (!body.rel) throw new Error('缺少 rel');
     if (typeof body.content !== 'string') throw new Error('缺少 content');
     const noteDir = resolveNoteDir(body.dir);
-    let content = body.content;
+    // 保存时规范化（明文阶段，在图片本地化/加密/云同步之前）；幂等，已规范化的笔记不再产生 diff
+    let content = normalizeMarkdownSource(body.content);
     let localized = 0;
     try {
       const loc = await localizeRemoteImagesInContent(noteDir, body.rel, content);

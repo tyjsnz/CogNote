@@ -367,14 +367,61 @@
     return html;
   }
 
+  // 围栏行：缩进 + ≥3 个反引号 + 剩余内容（rest 为空即 bare 闭合行）
+  const FENCE_RE = /^(\s*)(`{3,})(.*)$/;
+  // 粘连正文判据：rest 含空白，或含非 ASCII 字符（中文标题/正文/全角标点）
+  // 既无空白又纯 ASCII 的 rest（如 js、html、{、</code>）视为块内代码/语言标识，不拆
+  const GLUE_TEXT_RE = /\s|[^\x00-\x7F]/;
+
   function normalizeMarkdownSource(src) {
     if (typeof src !== 'string' || !src) return src || '';
     let t = src.replace(/\r\n?/g, '\n');
     // 清理常见 AI/粘贴残留标记与缩进问题（不触碰代码围栏内部）
     const lines = t.split('\n');
+    // 后缀统计：原始文档中从第 i 行到文末的"围栏标记行"（bare 行与粘连行各算一个）个数，
+    // 用于粘连判定的奇偶校验（剩余标记必须自己配对，偶数才拆）
+    const markerSuffix = new Array(lines.length + 1).fill(0);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      markerSuffix[i] = markerSuffix[i + 1] + (FENCE_RE.test(lines[i]) ? 1 : 0);
+    }
     let inFence = false;
+    let openerTicks = 0;
+    let shift = 0; // 拆分插入行造成的下标偏移（后缀数组按原始文档建立）
     for (let i = 0; i < lines.length; i++) {
-      if (/^\s*```/.test(lines[i])) { inFence = !inFence; continue; }
+      const fm = FENCE_RE.exec(lines[i]);
+      if (fm) {
+        const indent = fm[1];
+        const ticks = fm[2];
+        const rest = fm[3];
+        if (!inFence) {
+          // 块外一律视为开块（含合法 info string，如 ```sql、```## 标题），不拆
+          inFence = true;
+          openerTicks = ticks.length;
+          continue;
+        }
+        if (!rest.trim()) {
+          // bare 围栏行：闭合当前块
+          inFence = false;
+          openerTicks = 0;
+          continue;
+        }
+        // 围栏内 rest 非空：候选「粘连的闭合围栏 + 标题/正文」（外部复制丢失换行的典型残留）
+        const origIdx = i - shift;
+        const restMarkers = markerSuffix[origIdx + 1];
+        if (
+          ticks.length >= openerTicks &&
+          GLUE_TEXT_RE.test(rest) &&
+          restMarkers % 2 === 0
+        ) {
+          // 拆成独立闭合围栏 + 正文独立成行；正文行下一轮按普通行正常处理
+          lines[i] = indent + ticks;
+          lines.splice(i + 1, 0, rest);
+          shift++;
+          inFence = false;
+          openerTicks = 0;
+        }
+        continue; // 未拆分：视为块内代码内容，跳过清理
+      }
       if (inFence) continue;
       // 残留 ^^（AI 标注/插入语法残留，本渲染器不支持）
       lines[i] = lines[i].replace(/\^\^+/g, '');
