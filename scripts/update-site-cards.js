@@ -26,9 +26,10 @@ const MAP = {
   [`Cognote-v${V}-macos-x64.zip`]: `Cognote-v${V}-macos-x64.zip`,
   [`Cognote-v${V}-linux-x64.zip`]: `Cognote-v${V}-linux-x64.zip`,
   [`Cognote-Sync-Server-v${V}.zip`]: `Cognote-Sync-Server-v${V}.zip`,
-  [`Cognote-${V}-setup.exe`]: `Cognote Setup ${V}.exe`,
-  [`Cognote-${V}-macos-arm64.dmg`]: `Cognote-${V}-arm64.dmg`,
-  [`Cognote-${V}-macos-x64.dmg`]: `Cognote-${V}.dmg`,
+  // 桌面卡片名 = 实际产物名（electron-builder 输出 `Cognote Setup <版本>.exe`、`Cognote-<版本>-arm64.dmg`）
+  [`Cognote Setup ${V}.exe`]: `Cognote Setup ${V}.exe`,
+  [`Cognote-${V}-arm64.dmg`]: `Cognote-${V}-arm64.dmg`,
+  [`Cognote-${V}.dmg`]: `Cognote-${V}.dmg`,
 };
 
 const files = new Map();
